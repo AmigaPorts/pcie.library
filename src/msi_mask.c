@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "msi.h"
+#include "io.h"
 
 BOOL maskMsiVector(const struct PciConfig* config, ULONG device, const struct PciMsi* capability,
     ULONG vector, BOOL mask)
@@ -34,15 +35,6 @@ BOOL maskMsiVector(const struct PciConfig* config, ULONG device, const struct Pc
         readConfig(config, device, capability->mask_offset, 4, &actual) && ((actual ^ requested) & bit) == 0;
 }
 
-static uint32_t littleLong(uint32_t value)
-{
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return __builtin_bswap32(value);
-#else
-    return value;
-#endif
-}
-
 BOOL maskMsixVector(const struct PciMsixTables* tables, ULONG vector, BOOL mask)
 {
     if (!tables || !tables->table || (tables->table & 7) || !tables->table_size ||
@@ -52,16 +44,16 @@ BOOL maskMsixVector(const struct PciMsixTables* tables, ULONG vector, BOOL mask)
         return FALSE;
     }
 
-    volatile uint32_t* control = (volatile uint32_t*)(uintptr_t)(tables->table + vector * 16 + 12);
-    uint32_t current = littleLong(*control);
+    APTR control = (APTR)(uintptr_t)(tables->table + vector * 16 + 12);
+    uint32_t current = readPciLong(control);
     uint32_t requested = mask ? current | 1 : current & ~UINT32_C(1);
 
     if (requested == current) {
         return TRUE;
     }
 
-    *control = littleLong(requested);
+    writePciLong(control, requested);
 
     // A read of the same register completes the posted write before returning.
-    return ((littleLong(*control) ^ requested) & 1) == 0;
+    return ((readPciLong(control) ^ requested) & 1) == 0;
 }

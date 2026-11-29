@@ -1,15 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "msi.h"
+#include "io.h"
 #include <libraries/interrupt.h>
-
-static uint32_t littleLong(uint32_t value)
-{
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return __builtin_bswap32(value);
-#else
-    return value;
-#endif
-}
 
 BOOL programMsixVector(const struct PciMsixTables* tables, ULONG vector, const struct InterruptMessage* message)
 {
@@ -20,20 +12,20 @@ BOOL programMsixVector(const struct PciMsixTables* tables, ULONG vector, const s
         return FALSE;
     }
 
-    volatile uint32_t* entry = (volatile uint32_t*)(uintptr_t)(tables->table + vector * 16);
+    uint32_t* entry = (uint32_t*)(uintptr_t)(tables->table + vector * 16);
 
-    if (!(littleLong(entry[3]) & 1)) {
+    if (!(readPciLong(entry + 3) & 1)) {
         return FALSE;
     }
 
     // Each entry has an independent full-width message. Leave its mask and all
     // neighboring entries/PBA bits untouched; readback completes posted writes.
-    entry[0] = littleLong(message->address_low);
-    entry[1] = littleLong(message->address_high);
-    entry[2] = littleLong(message->data);
+    writePciLong(entry, message->address_low);
+    writePciLong(entry + 1, message->address_high);
+    writePciLong(entry + 2, message->data);
 
-    return littleLong(entry[0]) == message->address_low && littleLong(entry[1]) == message->address_high &&
-        littleLong(entry[2]) == message->data;
+    return readPciLong(entry) == message->address_low && readPciLong(entry + 1) == message->address_high &&
+        readPciLong(entry + 2) == message->data;
 }
 
 BOOL enableMsix(const struct PciConfig* config, ULONG device, const struct PciMsix* capability,
