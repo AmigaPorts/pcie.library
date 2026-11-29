@@ -40,6 +40,6 @@ void initPciInterruptServer(struct PciInterruptServer* server)
 #ifdef __mc68000__
     server->server.is_Node.ln_Type = NT_INTERRUPT;
 #endif
-    server->server.is_Code = (void (*)())dispatch;
+    server->server.is_Code = (APTR)dispatch;
     server->server.is_Data = server;
 }
