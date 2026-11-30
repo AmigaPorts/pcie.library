@@ -39,9 +39,14 @@ BOOL translateResources(APTR tree_base, APTR bridge, const struct PciResources* 
         enum PciAddressSpace space = bar->config & 1 ? PCI_IO : (bar->config & 6) == 4 ? PCI_MEMORY64
                                                                                        : PCI_MEMORY32;
 
-        if (bar->size && (!translatePciAddress(tree_base, bridge, space, bar->address, bar->size, &result.bars[i]) ||
-            !result.bars[i])) {
-            return FALSE;
+        if (bar->size) {
+            enum PciAddressResult status = lookupPciAddress(tree_base, bridge, space,
+                bar->address, bar->size, &result.bars[i]);
+
+            // Keep the BAR's PCI metadata even when the guest has no window for it.
+            if (status == PCI_ADDRESS_INVALID || (status == PCI_ADDRESS_MAPPED && !result.bars[i])) {
+                return FALSE;
+            }
         }
 
         if (space == PCI_MEMORY64) {

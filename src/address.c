@@ -343,32 +343,32 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
     return FALSE;
 }
 
-BOOL translatePciAddress(APTR DeviceTreeBase, APTR bridge, enum PciAddressSpace space,
+enum PciAddressResult lookupPciAddress(APTR DeviceTreeBase, APTR bridge, enum PciAddressSpace space,
     uint64_t base, uint64_t size, ULONG* address)
 {
     if (!DeviceTreeBase || !bridge || !address || space < PCI_IO || space > PCI_MEMORY64 ||
         !size || size - 1 > UINT64_MAX - base ||
         (space != PCI_MEMORY64 && (base > UINT32_MAX || size - 1 > UINT32_MAX - base))) {
-        return FALSE;
+        return PCI_ADDRESS_INVALID;
     }
 
     APTR parent = DT_GetParent(bridge);
 
     if (!parent || cellCount(DeviceTreeBase, bridge, "#address-cells", 0) != 3 ||
         cellCount(DeviceTreeBase, bridge, "#size-cells", 0) != 2) {
-        return FALSE;
+        return PCI_ADDRESS_INVALID;
     }
 
     unsigned pac = cellCount(DeviceTreeBase, parent, "#address-cells", 2);
 
     if (pac != 1 && pac != 2) {
-        return FALSE;
+        return PCI_ADDRESS_INVALID;
     }
 
     APTR property = DT_FindProperty(bridge, (CONST_STRPTR)"ranges");
 
     if (!property) {
-        return FALSE;
+        return PCI_ADDRESS_INVALID;
     }
 
     const UBYTE* value = DT_GetPropValue(property);
@@ -376,7 +376,7 @@ BOOL translatePciAddress(APTR DeviceTreeBase, APTR bridge, enum PciAddressSpace 
 
     // PCI spaces cannot be inferred from an empty ordinary identity mapping.
     if (!value || !length || length % stride) {
-        return FALSE;
+        return PCI_ADDRESS_INVALID;
     }
 
     BOOL found = FALSE;
@@ -393,14 +393,14 @@ BOOL translatePciAddress(APTR DeviceTreeBase, APTR bridge, enum PciAddressSpace 
             window - 1 > UINT64_MAX - child || window - 1 > UINT64_MAX - host ||
             (type != PCI_MEMORY64 && (child > UINT32_MAX || window - 1 > UINT32_MAX - child)) ||
             (pac == 1 && (host > UINT32_MAX || window - 1 > UINT32_MAX - host))) {
-            return FALSE;
+            return PCI_ADDRESS_INVALID;
         }
 
         // PCI binding section 12: range selection compares ss, not n or p.
         if (type == (unsigned)space && base >= child && base - child < window &&
             size <= window - (base - child)) {
             if (found) {
-                return FALSE;
+                return PCI_ADDRESS_INVALID;
             }
 
             translated = host + (base - child);
@@ -409,8 +409,20 @@ BOOL translatePciAddress(APTR DeviceTreeBase, APTR bridge, enum PciAddressSpace 
     }
 
     if (found) {
-        return dtTranslateAddress(DeviceTreeBase, parent, translated, size, address);
+        return dtTranslateAddress(DeviceTreeBase, parent, translated, size, address)
+            ? PCI_ADDRESS_MAPPED : PCI_ADDRESS_INVALID;
     }
 
-    return space == PCI_IO && translateAcpiPort(DeviceTreeBase, bridge, base, size, address);
+    if (space == PCI_IO) {
+        return translateAcpiPort(DeviceTreeBase, bridge, base, size, address)
+            ? PCI_ADDRESS_MAPPED : PCI_ADDRESS_INVALID;
+    }
+
+    return PCI_ADDRESS_OUTSIDE_WINDOW;
+}
+
+BOOL translatePciAddress(APTR tree_base, APTR bridge, enum PciAddressSpace space,
+    uint64_t base, uint64_t size, ULONG* address)
+{
+    return lookupPciAddress(tree_base, bridge, space, base, size, address) == PCI_ADDRESS_MAPPED;
 }
