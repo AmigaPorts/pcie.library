@@ -2,12 +2,10 @@
 #include "interrupt.h"
 #include "catalog.h"
 #include <exec/interrupts.h>
-#include <exec/libraries.h>
+#include "interrupt_client.h"
 #include <libraries/pci_constants.h>
-#define __NOLIBBASE__
-#include <proto/interrupt.h>
 
-LONG bindDeviceInterrupt(struct Library* InterruptBase, struct PciCatalog* catalog,
+LONG bindDeviceInterrupt(PciInterruptProvider* InterruptBase, struct PciCatalog* catalog,
     struct pci_dev* board, struct Interrupt* server)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
@@ -16,9 +14,7 @@ LONG bindDeviceInterrupt(struct Library* InterruptBase, struct PciCatalog* catal
         return GIC400_ERR_INVALID_ARGUMENT;
     }
 
-    if (!InterruptBase || InterruptBase->lib_Version < 1 ||
-        (InterruptBase->lib_Version == 1 && InterruptBase->lib_Revision < 9) ||
-        InterruptBase->lib_NegSize < 156) {
+    if (!hasInterruptProvider(InterruptBase, 9, 156)) {
         return GIC400_ERR_NOT_READY;
     }
 
@@ -83,7 +79,7 @@ LONG unbindDeviceInterrupt(struct PciCatalog* catalog, struct pci_dev* board, st
         return GIC400_ERR_INVALID_ARGUMENT;
     }
 
-    struct Library* InterruptBase = device->interrupt_library;
+    PciInterruptProvider* InterruptBase = device->interrupt_library;
 
     if (!InterruptBase) {
         return GIC400_ERR_NOT_READY;

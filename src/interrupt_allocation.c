@@ -1,21 +1,35 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "interrupt_allocation.h"
 #include "intx.h"
-#include <exec/memory.h>
+#ifdef __amigaos4__
+#include "config_mapping.h"
+#endif
+#include "pci_memory.h"
 #include <libraries/pci_constants.h>
 #include <libraries/bcmpcie_errors.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
 
 static BOOL canFallback(LONG status)
 {
     return status == PCIE_ERR_NOMEM || status == PCIE_ERR_NOTSUPP || status == PCIE_ERR_NODEV;
 }
 
-static LONG reserveMessages(struct ExecBase* SysBase, struct Library* provider, struct PciDevice* device,
+static LONG reserveMessages(struct ExecBase* SysBase, PciInterruptProvider* provider, struct PciDevice* device,
     const struct PciInterruptAllocation* description, ULONG type, ULONG minimum, ULONG maximum)
 {
-    struct PciInterruptAllocation* allocation = AllocMem(sizeof(*allocation), MEMF_PUBLIC | MEMF_CLEAR);
+#ifdef __amigaos4__
+    // PCI BAR mappings are lazy on OS4. Map the validated table and pending
+    // bits before asking the controller to reserve any MSI-X vectors.
+    if (type == PCI_IRQ_MSIX) {
+        const struct PciMsixTables* tables = &description->tables;
+
+        if (!mapBarRegion(device->config, tables->table, tables->table_size) ||
+            !mapBarRegion(device->config, tables->pending, tables->pending_size)) {
+            return PCIE_ERR_NOMEM;
+        }
+    }
+#endif
+
+    struct PciInterruptAllocation* allocation = allocatePciData(SysBase, sizeof(*allocation), TRUE);
 
     if (!allocation) {
         return PCIE_ERR_NOMEM;
@@ -35,13 +49,13 @@ static LONG reserveMessages(struct ExecBase* SysBase, struct Library* provider, 
         device->interrupt_provider = provider;
     } else if (!allocation->messages.messages) {
         device->interrupt_allocation = NULL;
-        FreeMem(allocation, sizeof(*allocation));
+        freePciData(SysBase, allocation, sizeof(*allocation));
     }
 
     return result;
 }
 
-LONG reserveDeviceInterrupts(struct ExecBase* SysBase, struct Library* provider,
+LONG reserveDeviceInterrupts(struct ExecBase* SysBase, PciInterruptProvider* provider,
     struct PciCatalog* catalog, struct pci_dev* board, ULONG minimum, ULONG maximum, ULONG flags)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
@@ -131,7 +145,7 @@ LONG releaseDeviceReservations(struct ExecBase* SysBase, struct PciCatalog* cata
     allocation->phase = PCI_INTERRUPT_RELEASING;
 
     if (allocation->servers) {
-        FreeMem(allocation->servers, allocation->messages.capacity * sizeof(*allocation->servers));
+        freePciData(SysBase, allocation->servers, allocation->messages.capacity * sizeof(*allocation->servers));
         allocation->servers = NULL;
     }
 
@@ -141,7 +155,7 @@ LONG releaseDeviceReservations(struct ExecBase* SysBase, struct PciCatalog* cata
         return result;
     }
 
-    FreeMem(allocation, sizeof(*allocation));
+    freePciData(SysBase, allocation, sizeof(*allocation));
     device->interrupt_allocation = NULL;
     device->interrupt_type = 0;
     device->interrupt_provider = NULL;

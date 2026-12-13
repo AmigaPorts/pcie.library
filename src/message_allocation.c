@@ -1,12 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "message_allocation.h"
-#include <exec/libraries.h>
-#include <exec/memory.h>
+#include "interrupt_client.h"
+#include "pci_memory.h"
 #include <libraries/pci_constants.h>
 #include <libraries/bcmpcie_errors.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
-#include <proto/interrupt.h>
 
 LONG pciInterruptError(LONG status)
 {
@@ -47,7 +44,7 @@ LONG releasePciMessages(struct ExecBase* SysBase, struct PciMessageAllocation* a
         return PCIE_ERR_INVAL;
     }
 
-    struct Library* InterruptBase = allocation->provider;
+    PciInterruptProvider* InterruptBase = allocation->provider;
 
     while (allocation->count) {
         ULONG count = allocation->type == PCI_IRQ_MSI ? allocation->count : 1;
@@ -61,13 +58,13 @@ LONG releasePciMessages(struct ExecBase* SysBase, struct PciMessageAllocation* a
         allocation->count = first;
     }
 
-    FreeMem(allocation->messages, allocation->capacity * sizeof(*allocation->messages));
+    freePciData(SysBase, allocation->messages, allocation->capacity * sizeof(*allocation->messages));
     *allocation = (struct PciMessageAllocation){0};
 
     return PCIE_OK;
 }
 
-LONG reservePciMessages(struct ExecBase* SysBase, struct Library* InterruptBase,
+LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* InterruptBase,
     ULONG type, ULONG minimum, ULONG maximum, ULONG limit, struct PciMessageAllocation* allocation)
 {
     if (!SysBase || !allocation || !maximum || minimum > maximum || !limit ||
@@ -80,9 +77,7 @@ LONG reservePciMessages(struct ExecBase* SysBase, struct Library* InterruptBase,
         return PCIE_ERR_BUSY;
     }
 
-    if (!InterruptBase || InterruptBase->lib_Version < 1 ||
-        (InterruptBase->lib_Version == 1 && InterruptBase->lib_Revision < 13) ||
-        InterruptBase->lib_NegSize < 192) {
+    if (!hasInterruptProvider(InterruptBase, 13, 192)) {
         return PCIE_ERR_NOTSUPP;
     }
 
@@ -106,7 +101,7 @@ LONG reservePciMessages(struct ExecBase* SysBase, struct Library* InterruptBase,
         return PCIE_ERR_NOMEM;
     }
 
-    struct InterruptMessage* messages = AllocMem(capacity * sizeof(*messages), MEMF_PUBLIC | MEMF_CLEAR);
+    struct InterruptMessage* messages = allocatePciData(SysBase, capacity * sizeof(*messages), TRUE);
 
     if (!messages) {
         return PCIE_ERR_NOMEM;

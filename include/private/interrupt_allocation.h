@@ -35,7 +35,7 @@ struct PciInterruptAllocation {
 // Caller holds the catalog lock and retains the open provider and DT mappings.
 // A negative result may retain interrupt_allocation when rollback is refused;
 // release it before retrying, changing resources or destroying the catalog.
-LONG reserveDeviceInterrupts(struct ExecBase* exec_base, struct Library* interrupt_base,
+LONG reserveDeviceInterrupts(struct ExecBase* exec_base, PciInterruptProvider* interrupt_base,
     struct PciCatalog* catalog, struct pci_dev* board, ULONG minimum, ULONG maximum, ULONG flags);
 
 // Release the reservation phase (or an allocation already stopped by the device

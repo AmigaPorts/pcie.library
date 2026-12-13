@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "interrupt_allocation.h"
 #include <exec/interrupts.h>
-#include <exec/memory.h>
+#include "pci_memory.h"
+#include "interrupt_client.h"
 #include <libraries/pci_constants.h>
 #include <libraries/bcmpcie_errors.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
-#include <proto/interrupt.h>
 
 static struct PciInterruptAllocation* deviceVector(struct PciDevice* device, ULONG vector)
 {
@@ -65,8 +63,8 @@ LONG bindDeviceMessage(struct ExecBase* SysBase, struct PciCatalog* catalog,
     }
 
     if (!allocation->servers) {
-        allocation->servers = AllocMem(allocation->messages.capacity * sizeof(*allocation->servers),
-            MEMF_PUBLIC | MEMF_CLEAR);
+        allocation->servers = allocatePciData(SysBase,
+            allocation->messages.capacity * sizeof(*allocation->servers), TRUE);
 
         if (!allocation->servers) {
             return PCIE_ERR_NOMEM;
@@ -77,7 +75,7 @@ LONG bindDeviceMessage(struct ExecBase* SysBase, struct PciCatalog* catalog,
         return allocation->servers[vector] == server ? PCIE_OK : PCIE_ERR_BUSY;
     }
 
-    struct Library* InterruptBase = allocation->messages.provider;
+    PciInterruptProvider* InterruptBase = allocation->messages.provider;
     LONG result = AddIntServerEx(allocation->messages.messages[vector].irq, 0, TRUE, server);
 
     if (result) {
@@ -152,7 +150,7 @@ LONG unbindDeviceMessage(struct PciCatalog* catalog, struct pci_dev* board,
         return PCIE_ERR_IO;
     }
 
-    struct Library* InterruptBase = allocation->messages.provider;
+    PciInterruptProvider* InterruptBase = allocation->messages.provider;
     LONG result = RemIntServerEx(allocation->messages.messages[vector].irq, server);
 
     if (result) {

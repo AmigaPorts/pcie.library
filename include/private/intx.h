@@ -7,7 +7,7 @@
 // an open provider reference and serializes the catalog. Zero minimum means one;
 // INTx cannot supply multiple vectors. No controller or device register access.
 // The public MSI-X/MSI/INTx selection policy is separate and still unfinished.
-LONG allocateIntx(struct Library* interrupt_base, struct PciCatalog* catalog,
+LONG allocateIntx(PciInterruptProvider* interrupt_base, struct PciCatalog* catalog,
     struct pci_dev* board, ULONG minimum);
 
 // Release the allocation only after the server has been removed and all users

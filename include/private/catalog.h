@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "interrupt_provider.h"
 #include "enumeration.h"
 #include "mapping.h"
 #include <libraries/openpci.h>
 
 struct ExecBase;
-struct Library;
 struct Interrupt;
 struct PciInterruptAllocation;
 struct PciInterruptSet;
@@ -31,9 +31,9 @@ struct PciDevice {
     BOOL prefer_msi;
     BOOL interrupt_prepared, interrupt_edge, interrupt_active_low;
     ULONG interrupt_irq, interrupt_type;
-    struct Library* interrupt_provider;
+    PciInterruptProvider* interrupt_provider;
     struct Interrupt* interrupt_server;
-    struct Library* interrupt_library;
+    PciInterruptProvider* interrupt_library;
     struct PciInterruptAllocation* interrupt_allocation;
     struct PciInterruptSet* interrupt_set;
 };

@@ -7,6 +7,9 @@ struct PciConfig {
     volatile UBYTE* address;
     ULONG size;
     UBYTE first_bus, last_bus;
+#ifdef __amigaos4__
+    struct ConfigMapping* mapping;
+#endif
 };
 
 // The caller finds a pci-host-ecam-generic node through devicetree.resource.
@@ -14,7 +17,7 @@ struct PciConfig {
 // an emulator pointer or a guessed physical address. Failure leaves output alone.
 BOOL readConfigWindow(APTR tree_base, APTR key, struct PciConfig* config);
 
-// Device = bus << 8 | slot << 3 | function. Values are native 68k integers;
+// Device = bus << 8 | slot << 3 | function. Values are native integers;
 // hardware transactions retain their exact byte/word/longword width. Invalid
 // requests do not touch hardware or alter read output. Absent functions return
 // the hardware response. The library owns serialization of compound operations.

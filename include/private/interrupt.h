@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "interrupt_provider.h"
 #include "devicetree_interrupt.h"
 
 // Resolve this PCI nexus's BDF (bus << 8 | slot << 3 | function) and INTx pin
@@ -24,7 +25,6 @@ struct PciDevice;
 BOOL resolveDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, const struct PciCatalog* catalog,
     const struct PciDevice* device, struct DtInterrupt* result);
 
-struct Library;
 struct pci_dev;
 
 // Prepare a catalog record through the public interrupt.library query (1.12+).
@@ -33,7 +33,7 @@ struct pci_dev;
 // failure leaves the record unchanged. Pin zero publishes no INTx source.
 // An allocation or bound server prevents re-preparation until released.
 // This does not acquire/register an IRQ, set polarity, or touch controller state.
-BOOL prepareDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, struct Library* interrupt_base,
+BOOL prepareDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, PciInterruptProvider* interrupt_base,
     struct PciCatalog* catalog, struct pci_dev* board);
 
 struct Interrupt;
@@ -49,7 +49,7 @@ struct Interrupt;
 // owns controller configuration and native vector allocation.
 // Return existing GIC status codes; failures preserve the binding record. A
 // failed registration can leave the otherwise unowned source polarity selected.
-LONG bindDeviceInterrupt(struct Library* interrupt_base, struct PciCatalog* catalog,
+LONG bindDeviceInterrupt(PciInterruptProvider* interrupt_base, struct PciCatalog* catalog,
     struct pci_dev* board, struct Interrupt* server);
 
 // Uses the originally retained provider. Caller quiesces the device and excludes

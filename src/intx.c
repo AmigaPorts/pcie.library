@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "intx.h"
-#include <exec/libraries.h>
+#include "interrupt_client.h"
 #include <libraries/pci_constants.h>
 #include <libraries/bcmpcie_errors.h>
 
-LONG allocateIntx(struct Library* interrupt_base, struct PciCatalog* catalog,
+LONG allocateIntx(PciInterruptProvider* interrupt_base, struct PciCatalog* catalog,
     struct pci_dev* board, ULONG minimum)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
@@ -25,9 +25,7 @@ LONG allocateIntx(struct Library* interrupt_base, struct PciCatalog* catalog,
         return PCIE_ERR_NODEV;
     }
 
-    if (!interrupt_base || interrupt_base->lib_Version < 1 ||
-        (interrupt_base->lib_Version == 1 && interrupt_base->lib_Revision < 9) ||
-        interrupt_base->lib_NegSize < 156) {
+    if (!hasInterruptProvider(interrupt_base, 9, 156)) {
         return PCIE_ERR_NOTSUPP;
     }
 

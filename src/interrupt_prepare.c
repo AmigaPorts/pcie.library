@@ -1,16 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "interrupt.h"
 #include "catalog.h"
-#include <exec/libraries.h>
-#define __NOLIBBASE__
-#include <proto/interrupt.h>
+#include "interrupt_client.h"
 
-BOOL prepareDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, struct Library* InterruptBase,
+BOOL prepareDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, PciInterruptProvider* InterruptBase,
     struct PciCatalog* catalog, struct pci_dev* board)
 {
-    if (!tree_base || !root || !bridge || !InterruptBase || InterruptBase->lib_Version < 1 ||
-        (InterruptBase->lib_Version == 1 && InterruptBase->lib_Revision < 12) ||
-        InterruptBase->lib_NegSize < 180) {
+    if (!tree_base || !root || !bridge || !hasInterruptProvider(InterruptBase, 12, 180)) {
         return FALSE;
     }
 

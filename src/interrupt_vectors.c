@@ -3,11 +3,9 @@
 #include "interrupt_allocation.h"
 #include "interrupt.h"
 #include "intx.h"
-#include <exec/memory.h>
+#include "pci_memory.h"
 #include <libraries/pci_constants.h>
 #include <libraries/bcmpcie_errors.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
 
 static LONG detach(struct PciCatalog* catalog, struct PciDevice* device, ULONG vector)
 {
@@ -84,13 +82,13 @@ LONG freeInterruptVectors(struct ExecBase* SysBase, struct PciCatalog* catalog, 
 
     if (set) {
         device->interrupt_set = NULL;
-        FreeMem(set, sizeof(*set) + set->count * sizeof(*set->servers));
+        freePciData(SysBase, set, sizeof(*set) + set->count * sizeof(*set->servers));
     }
 
     return PCIE_OK;
 }
 
-LONG allocateInterruptVectors(struct ExecBase* SysBase, struct Library* interrupt_base,
+LONG allocateInterruptVectors(struct ExecBase* SysBase, PciInterruptProvider* interrupt_base,
     struct PciCatalog* catalog, struct pci_dev* board, ULONG minimum, ULONG maximum, ULONG flags)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
@@ -109,7 +107,7 @@ LONG allocateInterruptVectors(struct ExecBase* SysBase, struct Library* interrup
         return count;
     }
 
-    struct PciInterruptSet* set = AllocMem(sizeof(*set) + count * sizeof(*set->servers), MEMF_PUBLIC | MEMF_CLEAR);
+    struct PciInterruptSet* set = allocatePciData(SysBase, sizeof(*set) + count * sizeof(*set->servers), TRUE);
 
     if (!set) {
         // A refused release stays reachable through the private device record;
