@@ -7,16 +7,27 @@
 #define CALLBACK_REGISTER(name)
 #endif
 
+#ifdef __amigaos4__
+static ULONG dispatch(struct ExceptionContext* context, struct ExecBase* exec_base, APTR data)
+{
+    struct PciInterruptServer* server = data;
+#else
 static ULONG dispatch(ULONG irq CALLBACK_REGISTER("d0"), struct PciInterruptServer* server CALLBACK_REGISTER("a1"),
     struct ExecBase* exec_base CALLBACK_REGISTER("a6"))
 {
+#endif
     struct Interrupt* client = server->client;
 
     if (!client || !client->is_Code) {
         return 0;
     }
 
-#ifdef __mc68000__
+#ifdef __amigaos4__
+    typedef ULONG (*Server)(struct ExceptionContext*, struct ExecBase*, APTR);
+    Server callback = (APTR)client->is_Code;
+
+    return callback(context, exec_base, client->is_Data);
+#elif defined(__mc68000__)
     register ULONG result asm("d0") = irq;
     register APTR data asm("a1") = client->is_Data;
     register struct ExecBase* sys_base asm("a6") = exec_base;
@@ -37,7 +48,7 @@ static ULONG dispatch(ULONG irq CALLBACK_REGISTER("d0"), struct PciInterruptServ
 void initPciInterruptServer(struct PciInterruptServer* server)
 {
     *server = (struct PciInterruptServer){0};
-#ifdef __mc68000__
+#if defined(__mc68000__) || defined(__amigaos4__)
     server->server.is_Node.ln_Type = NT_INTERRUPT;
 #endif
     server->server.is_Code = (APTR)dispatch;
