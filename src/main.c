@@ -13,6 +13,7 @@
 #include <exec/resident.h>
 #include <libraries/bcmpcie_errors.h>
 #include <libraries/pci_constants.h>
+#include <stddef.h>
 #include <utility/hooks.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -32,6 +33,15 @@ struct PciLibraryState {
 LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
 {
     return -1;
+}
+
+// GCC may emit memcpy for structure assignments even in a freestanding ROM.
+void* memcpy(void* destination, const void* source, size_t size)
+{
+    struct ExecBase* SysBase = *(struct ExecBase**)4UL;
+
+    CopyMem((APTR)source, destination, size);
+    return destination;
 }
 
 extern const UBYTE rom_end;
