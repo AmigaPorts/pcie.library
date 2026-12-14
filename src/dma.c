@@ -3,15 +3,49 @@
 
 #include <exec/execbase.h>
 #include <exec/memory.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
+#include "pci_memory.h"
+#ifdef __amigaos4__
+#include "dma_mapping.h"
+#endif
 
 struct PciDmaAllocation {
     struct PciDmaAllocation* next;
     APTR address;
     ULONG requested, reserved;
+#ifdef __amigaos4__
+    ULONG physical;
+#endif
 };
 
+#ifdef __amigaos4__
+BOOL dmaPhysicalAddress(const struct PciDmaMemory* memory, ULONG logical, ULONG* physical)
+{
+    for (const struct PciDmaAllocation* record = memory->allocations; record; record = record->next) {
+        ULONG offset = logical - (ULONG)record->address;
+
+        if (offset < record->requested) {
+            *physical = record->physical + offset;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+BOOL dmaVirtualAddress(const struct PciDmaMemory* memory, ULONG physical, ULONG* logical)
+{
+    for (const struct PciDmaAllocation* record = memory->allocations; record; record = record->next) {
+        ULONG offset = physical - record->physical;
+
+        if (offset < record->requested) {
+            *logical = (ULONG)record->address + offset;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+#else
 static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* memory, ULONG size)
 {
     // Exec's free lists are task-owned. Forbid covers this walk and AllocAbs;
@@ -66,6 +100,7 @@ static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* mem
 
     return result;
 }
+#endif
 
 APTR allocateDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory, ULONG size)
 {
@@ -75,7 +110,13 @@ APTR allocateDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory, UL
         return NULL;
     }
 
-    struct PciDmaAllocation* record = AllocMem(sizeof(*record), MEMF_PUBLIC);
+#ifdef __amigaos4__
+    if (!SysBase->MainInterface) {
+        return NULL;
+    }
+#endif
+
+    struct PciDmaAllocation* record = allocatePciData(SysBase, sizeof(*record), FALSE);
 
     if (!record) {
         return NULL;
@@ -84,17 +125,23 @@ APTR allocateDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory, UL
     // Keep both ends off other allocations' cache lines, including the trailing
     // partial line of an odd-sized request.
     ULONG reserved = (size + memory->alignment - 1) & ~(memory->alignment - 1);
+#ifdef __amigaos4__
+    APTR address = claimDmaPages(SysBase, memory, reserved, &record->physical);
+#else
     APTR address = claimMemory(SysBase, memory, reserved);
+#endif
 
     if (!address) {
-        FreeMem(record, sizeof(*record));
+        freePciData(SysBase, record, sizeof(*record));
 
         return NULL;
     }
 
+#ifndef __amigaos4__
     for (ULONG i = 0; i < reserved; ++i) {
         ((UBYTE*)address)[i] = 0;
     }
+#endif
 
     record->address = address;
     record->requested = size;
@@ -122,8 +169,8 @@ static BOOL release(struct ExecBase* SysBase, struct PciDmaMemory* memory, APTR 
             }
 
             *link = record->next;
-            FreeMem(record->address, record->reserved);
-            FreeMem(record, sizeof(*record));
+            freePciData(SysBase, record->address, record->reserved);
+            freePciData(SysBase, record, sizeof(*record));
 
             return TRUE;
         }

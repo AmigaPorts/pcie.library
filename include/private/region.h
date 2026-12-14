@@ -4,8 +4,9 @@
 #include "catalog.h"
 
 // ObtainPCIRegion's memory-BAR operation. Resolve the entire requested PCI bus
-// interval inside this device's prepared mappings. Never allocate/map/probe or
-// access device registers. Region zero is invalid. Preserve the existing ABI's
+// interval inside this device's prepared mappings. On OS4, acquire the requested
+// pages through Exec before returning. Never probe or access device registers.
+// Region zero is invalid. Preserve the existing ABI's
 // zero-size point lookup (including the end of a BAR); overlapping entries use
 // the first BAR in order. I/O BARs and the expansion ROM are excluded.
 // The caller retains the catalog/mappings and excludes resource replacement.

@@ -79,10 +79,10 @@ ULONG findCapability(const struct PciConfig* config, ULONG device, UBYTE capabil
     return offset;
 }
 
-ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capability)
+BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* result)
 {
-    if (!present(config, device)) {
-        return 0;
+    if (!result || !present(config, device)) {
+        return FALSE;
     }
 
     ULONG visited[32] = {0};
@@ -90,30 +90,47 @@ ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capa
 
     while (offset) {
         if (offset < 0x100 || offset > 0xffc || (offset & 3)) {
-            return 0;
+            return FALSE;
         }
 
         unsigned index = offset >> 2;
         ULONG bit = 1UL << (index & 31);
 
         if (visited[index >> 5] & bit) {
-            return 0;
+            return FALSE;
         }
 
         visited[index >> 5] |= bit;
 
         ULONG value;
 
-        if (!readConfig(config, device, offset, 4, &value) || !value || value == 0xffffffff) {
-            return 0;
+        if (!readConfig(config, device, offset, 4, &value)) {
+            return FALSE;
+        }
+
+        if (!value || value == 0xffffffff) {
+            break;
         }
 
         if ((value & 65535) == capability) {
-            return offset;
+            *result = offset;
+
+            return TRUE;
         }
 
         offset = value >> 20;
     }
 
-    return 0;
+    *result = 0;
+
+    return TRUE;
+}
+
+ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capability)
+{
+    ULONG offset = 0;
+
+    readExtCapability(config, device, capability, &offset);
+
+    return offset;
 }

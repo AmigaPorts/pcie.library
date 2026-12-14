@@ -2,8 +2,7 @@
 #include "window.h"
 
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 static ULONG cell(const UBYTE* bytes)
 {
@@ -28,9 +27,10 @@ static ULONG cells(APTR DeviceTreeBase, APTR key, const char* name, ULONG fallba
     return bytes && DT_GetPropLen(property) == 4 ? cell(bytes) : 0;
 }
 
-BOOL readPciMemoryWindow(APTR DeviceTreeBase, APTR bridge, struct PciMemoryWindow* window)
+BOOL visitPciWindows(APTR DeviceTreeBase, APTR bridge,
+    BOOL (*visit)(APTR, ULONG, uint64_t, uint64_t, uint64_t), APTR context)
 {
-    if (!DeviceTreeBase || !bridge || !window) {
+    if (!DeviceTreeBase || !bridge || !visit) {
         return FALSE;
     }
 
@@ -60,9 +60,6 @@ BOOL readPciMemoryWindow(APTR DeviceTreeBase, APTR bridge, struct PciMemoryWindo
         return FALSE;
     }
 
-    struct PciMemoryWindow selected = {0};
-    uint64_t cpu_address = 0;
-
     for (ULONG offset = 0; offset < length; offset += stride) {
         const UBYTE* entry = bytes + offset;
         ULONG flags = cell(entry), space = flags >> 24 & 3;
@@ -76,20 +73,48 @@ BOOL readPciMemoryWindow(APTR DeviceTreeBase, APTR bridge, struct PciMemoryWindo
             return FALSE;
         }
 
-        if (space != 1 && !(flags & UINT32_C(0x40000000)) && size > selected.size) {
-            selected.address = bus;
-            selected.size = size;
-            cpu_address = cpu;
+        if (!visit(context, flags, bus, cpu, size)) {
+            return FALSE;
         }
+    }
+
+    return TRUE;
+}
+
+struct WindowSelection {
+    struct PciMemoryWindow window;
+    uint64_t cpu;
+};
+
+static BOOL selectWindow(APTR context, ULONG flags, uint64_t bus, uint64_t cpu, uint64_t size)
+{
+    struct WindowSelection* selection = context;
+
+    if (((flags >> 24) & 3) != 1 && !(flags & UINT32_C(0x40000000)) && size > selection->window.size) {
+        selection->window.address = bus;
+        selection->window.size = size;
+        selection->cpu = cpu;
+    }
+
+    return TRUE;
+}
+
+BOOL readPciMemoryWindow(APTR DeviceTreeBase, APTR bridge, struct PciMemoryWindow* window)
+{
+    struct WindowSelection selected = {0};
+
+    if (!window || !visitPciWindows(DeviceTreeBase, bridge, selectWindow, &selected)) {
+        return FALSE;
     }
 
     ULONG translated;
 
-    if (selected.size && !dtTranslateAddress(DeviceTreeBase, parent, cpu_address, selected.size, &translated)) {
+    if (selected.window.size && !dtTranslateAddress(DeviceTreeBase, DT_GetParent(bridge),
+            selected.cpu, selected.window.size, &translated)) {
         return FALSE;
     }
 
-    *window = selected;
+    *window = selected.window;
 
     return TRUE;
 }

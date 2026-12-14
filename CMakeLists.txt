@@ -16,6 +16,76 @@ if(NOT TARGET interrupt)
     CPMGetPackage(interrupt.library)
 endif()
 
+if(AMIGAOS4)
+    add_library(pcie INTERFACE)
+    target_include_directories(pcie INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/os4"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    install(DIRECTORY include/os4/ include/libraries DESTINATION Developer/include)
+    install(FILES include/interfaces/pcie.h DESTINATION Developer/include/interfaces)
+    install(FILES sfd/pcie.sfd DESTINATION Developer/sfd)
+
+    add_library(pcie_catalog STATIC
+        src/os4/config_mapping.c
+        src/os4/dma_mapping.c
+        src/os4/memory.c
+        src/state.c
+        src/allocation.c
+        src/allocation_ranges.c
+        src/host.c
+        src/host_dma.c
+        src/shared_dma.c
+        src/window.c
+        src/resource.c
+        src/probe.c
+        src/prepare.c
+        src/board.c
+        src/mapping.c
+        src/region.c
+        src/attributes.c
+        src/attribute_get.c
+        src/command.c
+        src/ownership.c
+        src/reset.c
+        src/io.c
+        src/dma.c
+        src/board_dma.c
+        src/dma_address.c
+        src/dma_discovery.c
+        src/dma_acpi.c
+        src/dma_cache.c
+        src/devicetree_address.c
+        src/devicetree_interrupt.c
+        src/config.c
+        src/address.c
+        src/interrupt.c
+        src/interrupt_prepare.c
+        src/interrupt_server.c
+        src/intx.c
+        src/msi.c
+        src/msi_mask.c
+        src/msi_program.c
+        src/msix_program.c
+        src/message_allocation.c
+        src/interrupt_allocation.c
+        src/interrupt_program.c
+        src/message_server.c
+        src/interrupt_callback.c
+        src/interrupt_vectors.c
+        src/routing.c
+        src/enumeration.c
+        src/capability.c
+        src/device.c
+        src/catalog.c
+        src/find.c
+    )
+    target_include_directories(pcie_catalog PRIVATE include include/private)
+    target_link_libraries(pcie_catalog PRIVATE devicetree interrupt)
+    target_compile_options(pcie_catalog PRIVATE -O2 -ffreestanding -fno-common -msdata=none -Wall -Wextra -Werror)
+    add_subdirectory(src/os4)
+    return()
+endif()
+
 # Set default install prefix to ./install subdirectory
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
@@ -39,6 +109,8 @@ add_executable(pcie.library
     src/region.c
     src/config.c
     src/address.c
+    src/allocation.c
+    src/allocation_ranges.c
     src/interrupt.c
     src/interrupt_prepare.c
     src/interrupt_server.c

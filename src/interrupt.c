@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "interrupt.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 enum DtInterruptStatus lookupPciInterrupt(APTR DeviceTreeBase, APTR root, APTR bridge, ULONG device,
     ULONG pin, struct DtInterrupt* result)

@@ -15,3 +15,4 @@ ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capa
 // includes a well-formed list with no match (offset zero). Failure preserves
 // output, allowing a catalog scan to abort rather than hide a failed read.
 BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* offset);
+BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* offset);

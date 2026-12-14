@@ -2,8 +2,7 @@
 #include "address.h"
 
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 static uint32_t cell(const UBYTE* value)
 {
@@ -109,10 +108,7 @@ static uint64_t littleNumber(const UBYTE* data, unsigned width)
     return value;
 }
 
-// A root bridge's _CRS supplies the PCI-to-port translation. The already
-// exported port window supplies the port-to-guest translation. Neither address
-// is a platform constant, and memory ranges never imply identity port access.
-static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, uint64_t size, ULONG* address)
+APTR findAcpiPciRoot(APTR DeviceTreeBase, APTR bridge, APTR* namespace_key)
 {
     APTR root = bridge, parent;
 
@@ -125,19 +121,19 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
     if (!acpi || DT_GetParent(acpi) != root ||
         dtFindCompatible(DeviceTreeBase, root, acpi, "emu68,acpi-namespace") ||
         !propertyString(DeviceTreeBase, bridge, "compatible", "pci-host-ecam-generic")) {
-        return FALSE;
+        return NULL;
     }
 
     APTR property = DT_FindProperty(bridge, (CONST_STRPTR)"bus-range");
 
     if (!property || DT_GetPropLen(property) != 8) {
-        return FALSE;
+        return NULL;
     }
 
     const UBYTE* data = DT_GetPropValue(property);
 
     if (!data || cell(data) > cell(data + 4) || cell(data + 4) > 255) {
-        return FALSE;
+        return NULL;
     }
 
     ULONG first_bus = cell(data), domain = 0;
@@ -148,7 +144,7 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
         data = DT_GetPropValue(property);
 
         if (!data || DT_GetPropLen(property) != 4 || cell(data) > 65535) {
-            return FALSE;
+            return NULL;
         }
 
         domain = cell(data);
@@ -163,7 +159,7 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
 
         if (DT_FindProperty(key, (CONST_STRPTR)"acpi,hid-error") ||
             DT_FindProperty(key, (CONST_STRPTR)"acpi,cid-error")) {
-            return FALSE;
+            return NULL;
         }
 
         if (!propertyString(DeviceTreeBase, key, "acpi,hid", "PNP0A03") &&
@@ -177,12 +173,12 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
 
         if (!acpiInteger(DeviceTreeBase, key, "acpi,seg", "acpi,seg-error", &segment) || segment > 65535 ||
             !acpiInteger(DeviceTreeBase, key, "acpi,bbn", "acpi,bbn-error", &bus) || bus > 255) {
-            return FALSE;
+            return NULL;
         }
 
         if (domain == segment && first_bus == bus) {
             if (host) {
-                return FALSE;
+                return NULL;
             }
 
             host = key;
@@ -190,16 +186,33 @@ static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, u
     }
 
     if (!host || DT_FindProperty(host, (CONST_STRPTR)"acpi,crs-error")) {
+        return NULL;
+    }
+
+    *namespace_key = acpi;
+
+    return host;
+}
+
+// A root bridge's _CRS supplies the PCI-to-port translation. The already
+// exported port window supplies the port-to-guest translation. Neither address
+// is a platform constant, and memory ranges never imply identity port access.
+static BOOL translateAcpiPort(APTR DeviceTreeBase, APTR bridge, uint64_t base, uint64_t size, ULONG* address)
+{
+    APTR acpi;
+    APTR host = findAcpiPciRoot(DeviceTreeBase, bridge, &acpi);
+
+    if (!host) {
         return FALSE;
     }
 
-    property = DT_FindProperty(acpi, (CONST_STRPTR)"acpi,io-port-window");
+    APTR property = DT_FindProperty(acpi, (CONST_STRPTR)"acpi,io-port-window");
 
     if (!property || DT_GetPropLen(property) != 8) {
         return FALSE;
     }
 
-    data = DT_GetPropValue(property);
+    const UBYTE* data = DT_GetPropValue(property);
 
     if (!data) {
         return FALSE;

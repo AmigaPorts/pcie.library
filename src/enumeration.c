@@ -2,6 +2,9 @@
 #include "enumeration.h"
 
 #include <stdint.h>
+#ifdef __amigaos4__
+#include "config_mapping.h"
+#endif
 
 enum PciScanResult nextPciFunction(const struct PciConfig* config, ULONG* cursor,
     struct PciFunction* function)
@@ -15,7 +18,7 @@ enum PciScanResult nextPciFunction(const struct PciConfig* config, ULONG* cursor
     ULONG size = (end - first) << 12;
 
     if (*cursor < first || *cursor > end || config->size < size ||
-        (uintptr_t)config->address & 3 || size - 1 > UINTPTR_MAX - (uintptr_t)config->address) {
+        (uintptr_t)config->address & 3 || size - 1 > (uintptr_t)-1 - (uintptr_t)config->address) {
         return PCI_SCAN_ERROR;
     }
 
@@ -33,6 +36,9 @@ enum PciScanResult nextPciFunction(const struct PciConfig* config, ULONG* cursor
             return PCI_SCAN_RETRY;
         } // PCIe CRS software visibility.
         if ((id & 65535) == 65535) {
+#ifdef __amigaos4__
+            discardConfigPage(config, slot, 8);
+#endif
             device = slot + 8;
             continue;
         }
@@ -56,6 +62,9 @@ enum PciScanResult nextPciFunction(const struct PciConfig* config, ULONG* cursor
                 }
 
                 if ((current_id & 65535) == 65535) {
+#ifdef __amigaos4__
+                    discardConfigPage(config, device, 1);
+#endif
                     ++device;
                     continue;
                 }

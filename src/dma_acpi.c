@@ -2,8 +2,7 @@
 #include "dma_acpi.h"
 
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 static ULONG cell(const UBYTE* p)
 {

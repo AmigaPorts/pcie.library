@@ -1,11 +1,52 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "state.h"
+#include "allocation.h"
 #include "interrupt.h"
+#include "interrupt_client.h"
+#include "tree_client.h"
 
-#include <exec/libraries.h>
+#ifdef __amigaos4__
+#include <interfaces/exec.h>
+#else
 #define __NOLIBBASE__
 #include <proto/exec.h>
-#include <proto/devicetree.h>
+#endif
+
+static APTR openTree(struct ExecBase* SysBase)
+{
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    if (!exec) {
+        return NULL;
+    }
+
+    struct Library* resource = exec->OpenResource("devicetree.resource");
+
+    return resource ? exec->GetInterface(resource, "main", 1, NULL) : NULL;
+#else
+    return OpenResource((CONST_STRPTR)"devicetree.resource");
+#endif
+}
+
+static PciInterruptProvider* openInterrupts(struct ExecBase* SysBase)
+{
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    struct Library* library = exec->OpenLibrary("interrupt.library", 1);
+    if (!library) {
+        return NULL;
+    }
+
+    PciInterruptProvider* provider = (PciInterruptProvider*)exec->GetInterface(library, "main", 1, NULL);
+    if (!provider) {
+        exec->CloseLibrary(library);
+    }
+
+    return provider;
+#else
+    return OpenLibrary((CONST_STRPTR)"interrupt.library", 1);
+#endif
+}
 
 static struct PciHost* deviceHost(struct PciHosts* hosts, const struct PciDevice* device)
 {
@@ -57,7 +98,7 @@ static BOOL prepareCatalog(struct PciState* state)
         device->board.reserved = device;
     }
 
-    return TRUE;
+    return assignUnmappedBars(state->exec_base, state->tree_base, &state->hosts);
 }
 
 BOOL releasePciState(struct PciState* state)
@@ -78,15 +119,31 @@ BOOL releasePciState(struct PciState* state)
         return FALSE;
     }
 
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    if (state->interrupt_base) {
+        struct Library* library = state->interrupt_base->Data.LibBase;
+
+        exec->DropInterface((struct Interface*)state->interrupt_base);
+        exec->CloseLibrary(library);
+    }
+#else
     if (state->interrupt_base) {
         CloseLibrary(state->interrupt_base);
     }
+#endif
 
     APTR DeviceTreeBase = state->tree_base;
 
     if (state->root) {
         DT_CloseKey(state->root);
     }
+
+#ifdef __amigaos4__
+    if (DeviceTreeBase) {
+        exec->DropInterface(DeviceTreeBase);
+    }
+#endif
 
     state->exec_base = NULL;
     state->tree_base = state->root = NULL;
@@ -105,7 +162,7 @@ BOOL initializePciState(struct ExecBase* SysBase, struct PciState* result)
     }
 
     struct PciState pending = {.exec_base = SysBase};
-    APTR DeviceTreeBase = pending.tree_base = OpenResource((CONST_STRPTR)"devicetree.resource");
+    APTR DeviceTreeBase = pending.tree_base = openTree(SysBase);
 
     if (!DeviceTreeBase) {
         return FALSE;
@@ -114,14 +171,11 @@ BOOL initializePciState(struct ExecBase* SysBase, struct PciState* result)
     pending.root = DT_OpenKey((CONST_STRPTR)"/");
 
     if (!pending.root) {
-        return FALSE;
+        goto failed;
     }
 
-    pending.interrupt_base = OpenLibrary((CONST_STRPTR)"interrupt.library", 1);
-
-    if (!pending.interrupt_base || pending.interrupt_base->lib_Version < 1 ||
-        (pending.interrupt_base->lib_Version == 1 && pending.interrupt_base->lib_Revision < 13) ||
-        pending.interrupt_base->lib_NegSize < 192) {
+    pending.interrupt_base = openInterrupts(SysBase);
+    if (!hasInterruptProvider(pending.interrupt_base, 13, 192)) {
         goto failed;
     }
 
@@ -146,7 +200,12 @@ BOOL initializePciState(struct ExecBase* SysBase, struct PciState* result)
 
     // InitSemaphore embeds pointers to itself. Initialize at its final address,
     // never copy an initialized semaphore from temporary startup storage.
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    exec->InitSemaphore(&result->semaphore);
+#else
     InitSemaphore(&result->semaphore);
+#endif
 
     return TRUE;
 failed:

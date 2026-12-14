@@ -2,8 +2,7 @@
 #include "dma_discovery.h"
 
 #include "devicetree_interrupt.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 static ULONG cell(const UBYTE* value)
 {

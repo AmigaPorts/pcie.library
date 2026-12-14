@@ -7,8 +7,8 @@
 struct ExecBase;
 
 // Library-owned, validated inbound mappings obtained through devicetree.resource.
-// These describe reachable RAM, not BARs or arbitrary system Fast RAM. Retain
-// full PCI addresses; narrowing belongs at the existing public APTR boundary.
+// The logical field is in the device tree's CPU address space. On OS4 it
+// describes physical RAM, which may differ from an Exec allocation's address.
 struct PciDmaRange {
     ULONG logical, size;
     uint64_t bus;
@@ -30,12 +30,12 @@ struct PciDmaMemory {
 // ranges for the complete call. Alignment is a power of two, at least Exec's
 // eight-byte allocation quantum, supplied by platform cache discovery. Public
 // allocation flags are ignored by the reference ABI, not interpreted as MEMF_*.
-// Only free MEMF_PUBLIC|MEMF_FAST memory inside a reachable range is claimed.
+// Classic Exec uses public Fast RAM. OS4 uses locked, contiguous shared RAM.
 // Both ends are rounded to alignment; logical and bus starts must both align.
 // Zero-fill before returning. Exec owns RAM; no separate emulator allocator.
 APTR allocateDmaMemory(struct ExecBase* exec_base, struct PciDmaMemory* memory, ULONG size);
 
-// Match the exact allocation and original size before calling Exec FreeMem.
+// Match the exact allocation and original size before releasing it through Exec.
 // Wrong sizes, foreign/interior pointers and repeated releases change nothing.
 BOOL releaseDmaMemory(struct ExecBase* exec_base, struct PciDmaMemory* memory, APTR address, ULONG size);
 

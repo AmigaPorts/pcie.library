@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "host.h"
 
-#include <exec/memory.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
+#include "pci_memory.h"
 
 // Sweep logical interval boundaries, retaining only complete cache lines
 // reachable and aligned through every host. The first host supplies the bus
@@ -106,14 +104,14 @@ BOOL prepareSharedDma(struct ExecBase* SysBase, struct PciHosts* hosts)
     if (count) {
         ULONG filled = count;
 
-        ranges = AllocMem(count * sizeof(*ranges), MEMF_PUBLIC);
+        ranges = allocatePciData(SysBase, count * sizeof(*ranges), FALSE);
 
         if (!ranges) {
             return FALSE;
         }
 
         if (!commonRanges(hosts, ranges, &filled) || filled != count || !validateDmaRanges(ranges, count)) {
-            FreeMem(ranges, count * sizeof(*ranges));
+            freePciData(SysBase, ranges, count * sizeof(*ranges));
 
             return FALSE;
         }

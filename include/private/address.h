@@ -19,3 +19,5 @@ enum PciAddressResult lookupPciAddress(APTR tree_base, APTR bridge, enum PciAddr
 // this does not allocate a BAR or create a mapping. Failure leaves output alone.
 BOOL translatePciAddress(APTR tree_base, APTR bridge, enum PciAddressSpace space,
     uint64_t base, uint64_t size, ULONG* address);
+
+APTR findAcpiPciRoot(APTR tree_base, APTR bridge, APTR* namespace_key);

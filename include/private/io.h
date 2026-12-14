@@ -5,6 +5,15 @@
 
 struct ExecBase;
 
+// On PowerPC a volatile access alone does not order transactions on the bus.
+// Order descriptor writes before a doorbell and completion reads before data.
+static inline void orderPciAccess(void)
+{
+#ifdef __amigaos4__
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 // Classic accessors consume guest-visible addresses already obtained through
 // PCI resource mapping. Each call performs exactly one volatile transaction of
 // the named width; word/long values are little endian on the device. NULL reads

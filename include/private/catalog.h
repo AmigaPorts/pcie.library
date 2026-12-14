@@ -63,8 +63,8 @@ struct PciMatch {
 // scan order; any read/retry/allocation failure leaves existing entries intact.
 BOOL appendCatalog(struct ExecBase* exec_base, const struct PciConfig* config, struct PciCatalog* catalog);
 
-// Refuse atomically while any record retains an interrupt allocation/provider
-// or server. The caller must complete teardown before releasing host windows.
+// Refuse atomically while any board has an owner, an interrupt allocation,
+// a provider or a server. Complete teardown before releasing host windows.
 BOOL freeCatalog(struct ExecBase* exec_base, struct PciCatalog* catalog);
 
 // Read layout-dependent metadata for a discovered function without writes.
@@ -132,3 +132,6 @@ BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catal
 // the library semaphore across each operation and supplies the real Exec base.
 BOOL obtainCatalogCard(struct ExecBase* exec_base, struct PciCatalog* catalog, struct pci_dev* board);
 void releaseCatalogCard(struct ExecBase* exec_base, struct PciCatalog* catalog, struct pci_dev* board);
+
+BOOL readPciParents(const struct PciCatalog* catalog, const struct PciConfig* config,
+    UWORD parents[256], UBYTE ends[256]);

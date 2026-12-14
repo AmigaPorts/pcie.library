@@ -2,11 +2,9 @@
 #include "dma_discovery.h"
 #include "dma_acpi.h"
 
-#include <exec/memory.h>
+#include "pci_memory.h"
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/exec.h>
-#include <proto/devicetree.h>
+#include "tree_client.h"
 
 static ULONG cell(const UBYTE* value)
 {
@@ -267,7 +265,7 @@ BOOL discoverDmaMemory(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR bridg
     }
 
     state.capacity = state.count;
-    state.ranges = AllocMem(state.count * sizeof(*state.ranges), MEMF_PUBLIC);
+    state.ranges = allocatePciData(SysBase, state.count * sizeof(*state.ranges), FALSE);
 
     if (!state.ranges) {
         return FALSE;
@@ -276,7 +274,7 @@ BOOL discoverDmaMemory(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR bridg
     state.count = 0;
 
     if (!collect(&state, bridge) || state.count != state.capacity || !validateDmaRanges(state.ranges, state.count)) {
-        FreeMem(state.ranges, state.capacity * sizeof(*state.ranges));
+        freePciData(SysBase, state.ranges, state.capacity * sizeof(*state.ranges));
 
         return FALSE;
     }
@@ -293,7 +291,7 @@ BOOL freeDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory)
     }
 
     if (memory->ranges) {
-        FreeMem((APTR)memory->ranges, memory->count * sizeof(*memory->ranges));
+        freePciData(SysBase, (APTR)memory->ranges, memory->count * sizeof(*memory->ranges));
     }
 
     *memory = (struct PciDmaMemory){0};

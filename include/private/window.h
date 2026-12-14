@@ -16,3 +16,6 @@ struct PciMemoryWindow {
 // explicitly empty property or no eligible range yields a zero window; missing
 // or malformed descriptions fail and preserve output. Retain full PCI width.
 BOOL readPciMemoryWindow(APTR tree_base, APTR bridge, struct PciMemoryWindow* window);
+
+BOOL visitPciWindows(APTR tree_base, APTR bridge,
+    BOOL (*visit)(APTR, ULONG, uint64_t, uint64_t, uint64_t), APTR context);

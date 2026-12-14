@@ -2,6 +2,7 @@
 #include "config_mapping.h"
 #include "catalog.h"
 #include "pci_memory.h"
+#include <interrupt/mmio.h>
 
 struct BarPages {
     struct BarPages* next;
@@ -89,7 +90,8 @@ static BOOL acquirePage(struct ConfigMapping* mapping, APTR page, BOOL* acquired
         attributes = mmu->GetMemoryAttrs(page, 0);
     }
 
-    if ((attributes & mask) != required || mmu->GetPhysicalAddress(page) != page) {
+    struct ExecIFace* exec = (struct ExecIFace*)mapping->sys->MainInterface;
+    if ((attributes & mask) != required || !identityIoPage(exec, mmu, page, !*acquired)) {
         if (*acquired) {
             mmu->UnmapMemory(page, mapping->page_size);
         }

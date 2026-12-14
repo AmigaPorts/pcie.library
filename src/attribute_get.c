@@ -2,6 +2,9 @@
 #include "attributes.h"
 
 #include <libraries/pcitags.h>
+#ifdef __amigaos4__
+#include "config_mapping.h"
+#endif
 
 static BOOL attribute(const struct PciDevice* device, const struct PciMemoryWindow* window, ULONG tag, ULONG* value)
 {
@@ -9,7 +12,19 @@ static BOOL attribute(const struct PciDevice* device, const struct PciMemoryWind
     const struct PciDeviceInfo* info = &device->info;
 
     if (tag >= PRM_MemoryAddr0 && tag <= PRM_MemoryAddr5) {
-        *value = board->base_address[tag - PRM_MemoryAddr0];
+        unsigned index = tag - PRM_MemoryAddr0;
+        *value = board->base_address[index];
+#ifdef __amigaos4__
+        // Clients can use this CPU pointer directly, including for BARs
+        // above 4 GiB. Never map an address supplied through a writable shadow.
+        const struct PciBar* bar = &device->resources.bars[index];
+
+        if (*value && !(bar->config & 1) &&
+            (!device->resources_prepared || *value != device->mappings.bars[index] ||
+                bar->size > UINT32_MAX || !mapBarRegion(device->config, *value, (ULONG)bar->size))) {
+            *value = 0;
+        }
+#endif
     } else if (tag >= PRM_MemoryFlags0 && tag <= PRM_MemoryFlags5) {
         *value = board->base_size[tag - PRM_MemoryFlags0] & 15;
     } else if (tag >= PRM_MemorySize0 && tag <= PRM_MemorySize5) {

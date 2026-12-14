@@ -5,7 +5,7 @@
 // Build a temporary parent map from this library's catalog and ECAM reads.
 // There are exactly 256 possible bus numbers. No device pointers, emulator
 // services, allocations or configuration writes are needed for the walk.
-static BOOL readParents(const struct PciCatalog* catalog, const struct PciConfig* config,
+BOOL readPciParents(const struct PciCatalog* catalog, const struct PciConfig* config,
     UWORD parents[256], UBYTE ends[256])
 {
     for (unsigned bus = 0; bus < 256; ++bus) {
@@ -113,7 +113,7 @@ BOOL resolveDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, const struct
         }
 
         if (!have_parents) {
-            if (!readParents(catalog, config, parents, ends)) {
+            if (!readPciParents(catalog, config, parents, ends)) {
                 return FALSE;
             }
 

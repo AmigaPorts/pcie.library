@@ -19,6 +19,10 @@ struct PciHosts {
     struct PciDmaMemory shared_dma;
 };
 
+// Read the bridge descriptions without touching configuration memory. On OS4
+// the resulting ECAM addresses are physical until their mappings are verified.
+BOOL readPciHosts(struct ExecBase* exec_base, APTR tree_base, APTR root, struct PciHosts* result);
+
 // Discover enabled ECAM hosts through the original device-tree resource. The
 // public bus/devfn ABI addresses segment zero; explicitly described other
 // segments are left alone. Validate all windows before reading configuration.
@@ -52,8 +56,8 @@ BOOL releaseBoardDma(struct ExecBase* exec_base, struct PciHosts* hosts,
 
 // Classic address lookup: this board's BARs first, then its host's DMA ranges.
 // Unknown/foreign addresses return NULL; never infer an identity mapping.
-// APTR is the existing 32-bit public interface. Only the final bus result is
-// narrowed; retained BAR and DMA records continue to carry full PCI addresses.
+// OS4 resolves RAM through live, locked allocations only and rejects addresses
+// that would overflow the 32-bit APTR result. BAR metadata retains full width.
 APTR boardLogicalToPhysical(struct PciHosts* hosts, const struct pci_dev* board, APTR address);
 APTR boardPhysicalToLogical(struct PciHosts* hosts, const struct pci_dev* board, APTR address);
 

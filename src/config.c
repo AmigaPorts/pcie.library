@@ -3,8 +3,11 @@
 
 #include <stdint.h>
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/devicetree.h>
+#include "io.h"
+#include "tree_client.h"
+#ifdef __amigaos4__
+#include "config_mapping.h"
+#endif
 
 static uint32_t treeCell(const UBYTE* value)
 {
@@ -72,6 +75,12 @@ static volatile UBYTE* configAddress(const struct PciConfig* config, ULONG devic
         return NULL;
     }
 
+#ifdef __amigaos4__
+    if (!mapConfigPage(config, position)) {
+        return NULL;
+    }
+#endif
+
     return config->address + position;
 }
 
@@ -113,6 +122,7 @@ BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsi
         *value = littleLong(*(volatile uint32_t*)address);
     }
 
+    orderPciAccess();
     return TRUE;
 }
 
@@ -124,6 +134,8 @@ BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, uns
         return FALSE;
     }
 
+    orderPciAccess();
+
     if (width == 1) {
         *address = value;
     } else if (width == 2) {
@@ -132,5 +144,6 @@ BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, uns
         *(volatile uint32_t*)address = littleLong(value);
     }
 
+    orderPciAccess();
     return TRUE;
 }

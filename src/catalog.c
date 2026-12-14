@@ -1,9 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "catalog.h"
-
-#include <exec/memory.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
+#include "pci_memory.h"
 
 BOOL freeCatalog(struct ExecBase* SysBase, struct PciCatalog* catalog)
 {
@@ -12,8 +9,8 @@ BOOL freeCatalog(struct ExecBase* SysBase, struct PciCatalog* catalog)
     }
 
     for (struct PciDevice* device = catalog->first; device; device = device->next) {
-        if (device->interrupt_set || device->interrupt_allocation || device->interrupt_type || device->interrupt_server ||
-            device->interrupt_provider || device->interrupt_library) {
+        if (device->board.owner || device->interrupt_set || device->interrupt_allocation || device->interrupt_type ||
+            device->interrupt_server || device->interrupt_provider || device->interrupt_library) {
             return FALSE;
         }
     }
@@ -23,7 +20,7 @@ BOOL freeCatalog(struct ExecBase* SysBase, struct PciCatalog* catalog)
     while (device) {
         struct PciDevice* next = device->next;
 
-        FreeMem(device, sizeof(*device));
+        freePciData(SysBase, device, sizeof(*device));
         device = next;
     }
 
@@ -57,7 +54,7 @@ BOOL appendCatalog(struct ExecBase* SysBase, const struct PciConfig* config, str
             goto failed;
         }
 
-        struct PciDevice* device = AllocMem(sizeof(*device), MEMF_PUBLIC | MEMF_CLEAR);
+        struct PciDevice* device = allocatePciData(SysBase, sizeof(*device), TRUE);
 
         if (!device) {
             goto failed;

@@ -2,11 +2,12 @@
 #include "host.h"
 
 #include <stdint.h>
-#include <exec/memory.h>
+#include "pci_memory.h"
 #include "devicetree_address.h"
-#define __NOLIBBASE__
-#include <proto/exec.h>
-#include <proto/devicetree.h>
+#include "tree_client.h"
+#ifdef __amigaos4__
+#include "config_mapping.h"
+#endif
 
 BOOL freePciHosts(struct ExecBase* SysBase, struct PciHosts* hosts)
 {
@@ -27,7 +28,8 @@ BOOL freePciHosts(struct ExecBase* SysBase, struct PciHosts* hosts)
     }
 
     if (hosts->shared_dma.ranges) {
-        FreeMem((APTR)hosts->shared_dma.ranges, hosts->shared_dma.count * sizeof(*hosts->shared_dma.ranges));
+        freePciData(SysBase, (APTR)hosts->shared_dma.ranges,
+            hosts->shared_dma.count * sizeof(*hosts->shared_dma.ranges));
     }
 
     struct PciHost* host = hosts->first;
@@ -35,12 +37,16 @@ BOOL freePciHosts(struct ExecBase* SysBase, struct PciHosts* hosts)
     while (host) {
         struct PciHost* next = host->next;
 
+#ifdef __amigaos4__
+        closeConfigMapping(&host->config);
+#endif
+
         // These tables are owned by prepareHostDma; never a borrowed board map.
         if (host->dma.ranges) {
-            FreeMem((APTR)host->dma.ranges, host->dma.count * sizeof(*host->dma.ranges));
+            freePciData(SysBase, (APTR)host->dma.ranges, host->dma.count * sizeof(*host->dma.ranges));
         }
 
-        FreeMem(host, sizeof(*host));
+        freePciData(SysBase, host, sizeof(*host));
         host = next;
     }
 
@@ -49,11 +55,16 @@ BOOL freePciHosts(struct ExecBase* SysBase, struct PciHosts* hosts)
     return TRUE;
 }
 
-BOOL discoverPciHosts(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR root, struct PciHosts* result)
+static BOOL emptyHosts(const struct PciHosts* hosts)
 {
-    if (!SysBase || !DeviceTreeBase || !root || !result || result->first ||
-        result->catalog.first || result->catalog.last || result->catalog.count || result->shared_dma.ranges ||
-        result->shared_dma.count || result->shared_dma.alignment || result->shared_dma.allocations) {
+    return hosts && !hosts->first && !hosts->catalog.first && !hosts->catalog.last && !hosts->catalog.count &&
+        !hosts->shared_dma.ranges && !hosts->shared_dma.count && !hosts->shared_dma.alignment &&
+        !hosts->shared_dma.allocations;
+}
+
+BOOL readPciHosts(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR root, struct PciHosts* result)
+{
+    if (!SysBase || !DeviceTreeBase || !root || !emptyHosts(result)) {
         return FALSE;
     }
 
@@ -98,7 +109,7 @@ BOOL discoverPciHosts(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR root, 
             }
         }
 
-        struct PciHost* host = AllocMem(sizeof(*host), MEMF_PUBLIC | MEMF_CLEAR);
+        struct PciHost* host = allocatePciData(SysBase, sizeof(*host), TRUE);
 
         if (!host) {
             goto failed;
@@ -114,10 +125,36 @@ BOOL discoverPciHosts(struct ExecBase* SysBase, APTR DeviceTreeBase, APTR root, 
         goto failed;
     }
 
+    *result = pending;
+
+    return TRUE;
+failed:
+    freePciHosts(SysBase, &pending);
+
+    return FALSE;
+}
+
+BOOL discoverPciHosts(struct ExecBase* SysBase, APTR tree_base, APTR root, struct PciHosts* result)
+{
+    struct PciHosts pending = {0};
+
+    if (!emptyHosts(result) || !readPciHosts(SysBase, tree_base, root, &pending)) {
+        return FALSE;
+    }
+
     for (struct PciHost* host = pending.first; host; host = host->next) {
+#ifdef __amigaos4__
+        if (!openConfigMapping(SysBase, &host->config)) {
+            goto failed;
+        }
+#endif
+
         if (!appendCatalog(SysBase, &host->config, &pending.catalog)) {
             goto failed;
         }
+#ifdef __amigaos4__
+        trimConfigMapping(&host->config, &pending.catalog);
+#endif
     }
 
     *result = pending;

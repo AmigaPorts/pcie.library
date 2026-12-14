@@ -15,20 +15,33 @@
 #include <libraries/pci_constants.h>
 #include <stddef.h>
 #include <utility/hooks.h>
+
+#include "library.h"
+
+#ifdef __amigaos4__
+#include <interfaces/exec.h>
+#include <interfaces/pcie.h>
+
+typedef struct PCIEIFace PciContext;
+#define PCI_REG(name)
+
+static inline struct PciState* pciState(PciContext* self)
+{
+    struct PciLibraryBase* base = (struct PciLibraryBase*)self->Data.LibBase;
+
+    return &base->shared->pci;
+}
+#else
 #define __NOLIBBASE__
 #include <proto/exec.h>
 
-struct PciLibraryState;
-struct PciLibraryBase {
-    struct Library library;
-    struct PciLibraryState* shared;
-};
+typedef struct PciLibraryBase PciContext;
+#define PCI_REG(name) asm(name)
 
-struct PciLibraryState {
-    struct PciState pci;
-    struct PciLibraryBase* bases[2];
-    ULONG seglist;
-};
+static inline struct PciState* pciState(PciContext* self)
+{
+    return &self->shared->pci;
+}
 
 LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
 {
@@ -56,12 +69,19 @@ const struct Resident pcieResident __attribute__((used)) = {
     (APTR)library_name, (APTR)library_id, (APTR)residentInit
 };
 
-static struct PciState* lockLibrary(struct PciLibraryBase* base)
+#endif
+
+static struct PciState* lockLibrary(PciContext* self)
 {
-    struct PciState* state = &base->shared->pci;
+    struct PciState* state = pciState(self);
     struct ExecBase* SysBase = state->exec_base;
 
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    exec->ObtainSemaphore(&state->semaphore);
+#else
     ObtainSemaphore(&state->semaphore);
+#endif
 
     return state;
 }
@@ -70,9 +90,35 @@ static void unlockLibrary(struct PciState* state)
 {
     struct ExecBase* SysBase = state->exec_base;
 
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    exec->ReleaseSemaphore(&state->semaphore);
+#else
     ReleaseSemaphore(&state->semaphore);
+#endif
 }
 
+static inline void disableDispatch(struct ExecBase* SysBase)
+{
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    exec->Disable();
+#else
+    Disable();
+#endif
+}
+
+static inline void enableDispatch(struct ExecBase* SysBase)
+{
+#ifdef __amigaos4__
+    struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
+    exec->Enable();
+#else
+    Enable();
+#endif
+}
+
+#ifndef __amigaos4__
 static void freeBase(struct ExecBase* SysBase, struct PciLibraryBase* base)
 {
     FreeMem((UBYTE*)base - base->library.lib_NegSize, base->library.lib_NegSize + base->library.lib_PosSize);
@@ -129,51 +175,65 @@ static ULONG libClose(struct PciLibraryBase* base asm("a6"))
     return 0;
 }
 
-static ULONG libNull(void)
+#endif
+
+#define PCI_SELF PciContext* self PCI_REG("a6")
+
+// The native interface is passed first on PPC. Classic callers supply the
+// library base in A6, independently of the argument order in C.
+static ULONG libNull(PCI_SELF)
 {
+    (void)self;
     return 0;
 }
 
 // Retained OpenPCI compatibility identifier, not hardware discovery.
-static UWORD pciBus(void)
+static UWORD pciBus(PCI_SELF)
 {
+    (void)self;
     return BCM2711PCIeBus;
 }
 
-static UBYTE inputByte(APTR address asm("a0"))
+static UBYTE inputByte(PCI_SELF, APTR address PCI_REG("a0"))
 {
+    (void)self;
     return readPciByte(address);
 }
 
-static void outputByte(UBYTE value asm("d0"), APTR address asm("a0"))
+static void outputByte(PCI_SELF, UBYTE value PCI_REG("d0"), APTR address PCI_REG("a0"))
 {
+    (void)self;
     writePciByte(address, value);
 }
 
-static UWORD inputWord(APTR address asm("a0"))
+static UWORD inputWord(PCI_SELF, APTR address PCI_REG("a0"))
 {
+    (void)self;
     return readPciWord(address);
 }
 
-static void outputWord(UWORD value asm("d0"), APTR address asm("a0"))
+static void outputWord(PCI_SELF, UWORD value PCI_REG("d0"), APTR address PCI_REG("a0"))
 {
+    (void)self;
     writePciWord(address, value);
 }
 
-static ULONG inputLong(APTR address asm("a0"))
+static ULONG inputLong(PCI_SELF, APTR address PCI_REG("a0"))
 {
+    (void)self;
     return readPciLong(address);
 }
 
-static void outputLong(ULONG value asm("d0"), APTR address asm("a0"))
+static void outputLong(PCI_SELF, ULONG value PCI_REG("d0"), APTR address PCI_REG("a0"))
 {
+    (void)self;
     writePciLong(address, value);
 }
 
-static void copyMemory(APTR source asm("a0"), APTR destination asm("a1"), ULONG size asm("d0"),
-    struct PciLibraryBase* base asm("a6"))
+static void copyMemory(PCI_SELF, APTR source PCI_REG("a0"), APTR destination PCI_REG("a1"),
+    ULONG size PCI_REG("d0"))
 {
-    copyPciMemory(base->shared->pci.exec_base, source, destination, size);
+    copyPciMemory(pciState(self)->exec_base, source, destination, size);
 }
 
 // Walk retained records, comparing the public identity shadows as the ABI
@@ -218,12 +278,12 @@ static struct pci_dev* findClassic(struct PciState* state, struct pci_dev* previ
     return NULL;
 }
 
-static struct pci_dev* findDevice(UWORD vendor asm("d0"), UWORD product asm("d1"),
-    struct pci_dev* previous asm("a0"), struct PciLibraryBase* base asm("a6"))
+static struct pci_dev* findDevice(PCI_SELF, UWORD vendor PCI_REG("d0"), UWORD product PCI_REG("d1"),
+    struct pci_dev* previous PCI_REG("a0"))
 {
     struct PciMatch match = { .fields = (vendor != 0xffff ? PCI_MATCH_VENDOR : 0) |
         (product != 0xffff ? PCI_MATCH_DEVICE : 0), .vendor = vendor, .device = product };
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct pci_dev* result = findClassic(state, previous, &match);
 
     unlockLibrary(state);
@@ -231,11 +291,11 @@ static struct pci_dev* findDevice(UWORD vendor asm("d0"), UWORD product asm("d1"
     return result;
 }
 
-static struct pci_dev* findClass(ULONG class_code asm("d0"), struct pci_dev* previous asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static struct pci_dev* findClass(PCI_SELF, ULONG class_code PCI_REG("d0"),
+    struct pci_dev* previous PCI_REG("a0"))
 {
     struct PciMatch match = {.fields = PCI_MATCH_CLASS, .class_code = class_code};
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct pci_dev* result = findClassic(state, previous, &match);
 
     unlockLibrary(state);
@@ -243,10 +303,10 @@ static struct pci_dev* findClass(ULONG class_code asm("d0"), struct pci_dev* pre
     return result;
 }
 
-static struct pci_dev* findSlot(UBYTE bus asm("d0"), ULONG devfn asm("d1"), struct PciLibraryBase* base asm("a6"))
+static struct pci_dev* findSlot(PCI_SELF, UBYTE bus PCI_REG("d0"), ULONG devfn PCI_REG("d1"))
 {
     struct PciMatch match = {.fields = PCI_MATCH_SLOT, .slot = (ULONG)bus << 8 | (UBYTE)devfn};
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct pci_dev* result = findClassic(state, NULL, &match);
 
     unlockLibrary(state);
@@ -254,9 +314,9 @@ static struct pci_dev* findSlot(UBYTE bus asm("d0"), ULONG devfn asm("d1"), stru
     return result;
 }
 
-static ULONG readBoardConfig(struct PciLibraryBase* base, struct pci_dev* board, ULONG offset, unsigned width)
+static ULONG readBoardConfig(PciContext* self, struct pci_dev* board, ULONG offset, unsigned width)
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     ULONG value = ~0UL;
 
@@ -269,10 +329,10 @@ static ULONG readBoardConfig(struct PciLibraryBase* base, struct pci_dev* board,
     return value;
 }
 
-static void writeBoardConfig(struct PciLibraryBase* base, struct pci_dev* board,
+static void writeBoardConfig(PciContext* self, struct pci_dev* board,
     ULONG offset, unsigned width, ULONG value)
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
 
     if (device) {
@@ -282,81 +342,75 @@ static void writeBoardConfig(struct PciLibraryBase* base, struct pci_dev* board,
     unlockLibrary(state);
 }
 
-static UBYTE readConfigByte(UBYTE offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static UBYTE readConfigByte(PCI_SELF, UBYTE offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 1);
+    return readBoardConfig(self, board, offset, 1);
 }
 
-static void writeConfigByte(UBYTE offset asm("d0"), UBYTE value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeConfigByte(PCI_SELF, UBYTE offset PCI_REG("d0"), UBYTE value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 1, value);
+    writeBoardConfig(self, board, offset, 1, value);
 }
 
-static UWORD readConfigWord(UBYTE offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static UWORD readConfigWord(PCI_SELF, UBYTE offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 2);
+    return readBoardConfig(self, board, offset, 2);
 }
 
-static void writeConfigWord(UBYTE offset asm("d0"), UWORD value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeConfigWord(PCI_SELF, UBYTE offset PCI_REG("d0"), UWORD value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 2, value);
+    writeBoardConfig(self, board, offset, 2, value);
 }
 
-static ULONG readConfigLong(UBYTE offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static ULONG readConfigLong(PCI_SELF, UBYTE offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 4);
+    return readBoardConfig(self, board, offset, 4);
 }
 
-static void writeConfigLong(UBYTE offset asm("d0"), ULONG value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeConfigLong(PCI_SELF, UBYTE offset PCI_REG("d0"), ULONG value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 4, value);
+    writeBoardConfig(self, board, offset, 4, value);
 }
 
-static UBYTE readExtConfigByte(ULONG offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static UBYTE readExtConfigByte(PCI_SELF, ULONG offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 1);
+    return readBoardConfig(self, board, offset, 1);
 }
 
-static void writeExtConfigByte(ULONG offset asm("d0"), UBYTE value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeExtConfigByte(PCI_SELF, ULONG offset PCI_REG("d0"), UBYTE value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 1, value);
+    writeBoardConfig(self, board, offset, 1, value);
 }
 
-static UWORD readExtConfigWord(ULONG offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static UWORD readExtConfigWord(PCI_SELF, ULONG offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 2);
+    return readBoardConfig(self, board, offset, 2);
 }
 
-static void writeExtConfigWord(ULONG offset asm("d0"), UWORD value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeExtConfigWord(PCI_SELF, ULONG offset PCI_REG("d0"), UWORD value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 2, value);
+    writeBoardConfig(self, board, offset, 2, value);
 }
 
-static ULONG readExtConfigLong(ULONG offset asm("d0"), struct pci_dev* board asm("a0"),
-    struct PciLibraryBase* base asm("a6"))
+static ULONG readExtConfigLong(PCI_SELF, ULONG offset PCI_REG("d0"), struct pci_dev* board PCI_REG("a0"))
 {
-    return readBoardConfig(base, board, offset, 4);
+    return readBoardConfig(self, board, offset, 4);
 }
 
-static void writeExtConfigLong(ULONG offset asm("d0"), ULONG value asm("d1"),
-    struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void writeExtConfigLong(PCI_SELF, ULONG offset PCI_REG("d0"), ULONG value PCI_REG("d1"),
+    struct pci_dev* board PCI_REG("a0"))
 {
-    writeBoardConfig(base, board, offset, 4, value);
+    writeBoardConfig(self, board, offset, 4, value);
 }
 
-static BOOL setMaster(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static BOOL setMaster(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     BOOL result = setCatalogMaster(&state->hosts.catalog, board);
 
     unlockLibrary(state);
@@ -364,9 +418,9 @@ static BOOL setMaster(struct pci_dev* board asm("a0"), struct PciLibraryBase* ba
     return result;
 }
 
-static BOOL obtainCard(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static BOOL obtainCard(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     BOOL result = obtainCatalogCard(state->exec_base, &state->hosts.catalog, board);
 
     unlockLibrary(state);
@@ -374,18 +428,18 @@ static BOOL obtainCard(struct pci_dev* board asm("a0"), struct PciLibraryBase* b
     return result;
 }
 
-static void releaseCard(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void releaseCard(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
 
     releaseCatalogCard(state->exec_base, &state->hosts.catalog, board);
     unlockLibrary(state);
 }
 
-static struct pci_dev* findBoard(struct pci_dev* previous asm("a0"), struct TagItem* tags asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static struct pci_dev* findBoard(PCI_SELF, struct pci_dev* previous PCI_REG("a0"),
+    struct TagItem* tags PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct pci_dev* result = findCatalogBoard(&state->hosts.catalog, previous, tags);
 
     unlockLibrary(state);
@@ -393,10 +447,9 @@ static struct pci_dev* findBoard(struct pci_dev* previous asm("a0"), struct TagI
     return result;
 }
 
-static ULONG getBoardAttrs(struct pci_dev* board asm("a0"), struct TagItem* tags asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static ULONG getBoardAttrs(PCI_SELF, struct pci_dev* board PCI_REG("a0"), struct TagItem* tags PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     ULONG result = 0;
 
@@ -412,10 +465,9 @@ static ULONG getBoardAttrs(struct pci_dev* board asm("a0"), struct TagItem* tags
     return result;
 }
 
-static BOOL setBoardAttrs(struct pci_dev* board asm("a0"), struct TagItem* tags asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static BOOL setBoardAttrs(PCI_SELF, struct pci_dev* board PCI_REG("a0"), struct TagItem* tags PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     BOOL result = setCatalogAttrs(&state->hosts.catalog, board, tags);
 
     unlockLibrary(state);
@@ -423,9 +475,9 @@ static BOOL setBoardAttrs(struct pci_dev* board asm("a0"), struct TagItem* tags 
     return result;
 }
 
-static APTR allocateDma(ULONG size asm("d0"), ULONG flags asm("d1"), struct PciLibraryBase* base asm("a6"))
+static APTR allocateDma(PCI_SELF, ULONG size PCI_REG("d0"), ULONG flags PCI_REG("d1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     APTR result = allocateBoardDma(state->exec_base, &state->hosts, NULL, size, flags);
 
     unlockLibrary(state);
@@ -433,33 +485,32 @@ static APTR allocateDma(ULONG size asm("d0"), ULONG flags asm("d1"), struct PciL
     return result;
 }
 
-static void releaseDma(APTR memory asm("a0"), ULONG size asm("d0"), struct PciLibraryBase* base asm("a6"))
+static void releaseDma(PCI_SELF, APTR memory PCI_REG("a0"), ULONG size PCI_REG("d0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
 
     releaseBoardDma(state->exec_base, &state->hosts, NULL, memory, size);
     unlockLibrary(state);
 }
 
-static APTR allocateForBoard(struct pci_dev* board asm("a0"), ULONG size asm("d0"), ULONG flags asm("d1"),
-    struct PciLibraryBase* base asm("a6"))
+static APTR allocateForBoard(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG size PCI_REG("d0"),
+    ULONG flags PCI_REG("d1"))
 {
     (void)board;
 
-    return allocateDma(size, flags, base);
+    return allocateDma(self, size, flags);
 }
 
-static void releaseForBoard(struct pci_dev* board asm("a0"), APTR memory asm("a1"), ULONG size asm("d0"),
-    struct PciLibraryBase* base asm("a6"))
+static void releaseForBoard(PCI_SELF, struct pci_dev* board PCI_REG("a0"), APTR memory PCI_REG("a1"),
+    ULONG size PCI_REG("d0"))
 {
     (void)board;
-    releaseDma(memory, size, base);
+    releaseDma(self, memory, size);
 }
 
-static APTR logicalToPhysical(APTR address asm("a0"), struct pci_dev* board asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static APTR logicalToPhysical(PCI_SELF, APTR address PCI_REG("a0"), struct pci_dev* board PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     APTR result = boardLogicalToPhysical(&state->hosts, board, address);
 
     unlockLibrary(state);
@@ -467,10 +518,9 @@ static APTR logicalToPhysical(APTR address asm("a0"), struct pci_dev* board asm(
     return result;
 }
 
-static APTR physicalToLogical(APTR address asm("a0"), struct pci_dev* board asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static APTR physicalToLogical(PCI_SELF, APTR address PCI_REG("a0"), struct pci_dev* board PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     APTR result = boardPhysicalToLogical(&state->hosts, board, address);
 
     unlockLibrary(state);
@@ -479,8 +529,10 @@ static APTR physicalToLogical(APTR address asm("a0"), struct pci_dev* board asm(
 }
 
 // The reference ABI accepts these hooks without retaining or calling them.
-static BOOL addMemoryHandler(struct pci_dev* board asm("a0"), struct Hook* hook asm("a1"), BYTE priority asm("d0"))
+static BOOL addMemoryHandler(PCI_SELF, struct pci_dev* board PCI_REG("a0"), struct Hook* hook PCI_REG("a1"),
+    BYTE priority PCI_REG("d0"))
 {
+    (void)self;
     (void)board;
     (void)hook;
     (void)priority;
@@ -488,18 +540,19 @@ static BOOL addMemoryHandler(struct pci_dev* board asm("a0"), struct Hook* hook 
     return TRUE;
 }
 
-static BOOL remMemoryHandler(struct pci_dev* board asm("a0"), struct Hook* hook asm("a1"))
+static BOOL remMemoryHandler(PCI_SELF, struct pci_dev* board PCI_REG("a0"), struct Hook* hook PCI_REG("a1"))
 {
+    (void)self;
     (void)board;
     (void)hook;
 
     return TRUE;
 }
 
-static APTR obtainRegion(struct pci_dev* board asm("a0"), ULONG region asm("a1"), ULONG size asm("d0"),
-    struct PciLibraryBase* base asm("a6"))
+static APTR obtainRegion(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG region PCI_REG("a1"),
+    ULONG size PCI_REG("d0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     APTR result = obtainDeviceRegion(&state->hosts.catalog, board, region, size);
 
     unlockLibrary(state);
@@ -508,15 +561,16 @@ static APTR obtainRegion(struct pci_dev* board asm("a0"), ULONG region asm("a1")
 }
 
 // BAR mappings last for the device catalog's lifetime; this API does not unmap.
-static void releaseRegion(struct pci_dev* board asm("a0"), APTR address asm("a1"))
+static void releaseRegion(PCI_SELF, struct pci_dev* board PCI_REG("a0"), APTR address PCI_REG("a1"))
 {
+    (void)self;
     (void)board;
     (void)address;
 }
 
-static ULONG capability(struct pci_dev* board asm("a0"), UBYTE id asm("d0"), struct PciLibraryBase* base asm("a6"))
+static ULONG capability(PCI_SELF, struct pci_dev* board PCI_REG("a0"), UBYTE id PCI_REG("d0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     ULONG result = device ? findCapability(device->config, device->info.function.device, id) : 0;
 
@@ -525,9 +579,9 @@ static ULONG capability(struct pci_dev* board asm("a0"), UBYTE id asm("d0"), str
     return result;
 }
 
-static ULONG extCapability(struct pci_dev* board asm("a0"), UWORD id asm("d0"), struct PciLibraryBase* base asm("a6"))
+static ULONG extCapability(PCI_SELF, struct pci_dev* board PCI_REG("a0"), UWORD id PCI_REG("d0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     ULONG result = device ? findExtCapability(device->config, device->info.function.device, id) : 0;
 
@@ -536,9 +590,9 @@ static ULONG extCapability(struct pci_dev* board asm("a0"), UWORD id asm("d0"), 
     return result;
 }
 
-static LONG resetFunction(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static LONG resetFunction(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     LONG result = resetDeviceFunction(state->exec_base, &state->hosts.catalog, board);
 
     unlockLibrary(state);
@@ -548,85 +602,85 @@ static LONG resetFunction(struct pci_dev* board asm("a0"), struct PciLibraryBase
 
 // Task-level IRQ operations hold the catalog lock and exclude guest dispatch.
 // The provider alone allocates, routes and controls the native interrupt source.
-static LONG allocVectors(struct pci_dev* board asm("a0"), ULONG minimum asm("d0"), ULONG maximum asm("d1"),
-    ULONG flags asm("d2"), struct PciLibraryBase* base asm("a6"))
+static LONG allocVectors(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG minimum PCI_REG("d0"),
+    ULONG maximum PCI_REG("d1"), ULONG flags PCI_REG("d2"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
 
-    Disable();
+    disableDispatch(SysBase);
 
     LONG result = allocateInterruptVectors(SysBase, state->interrupt_base, &state->hosts.catalog,
         board, minimum, maximum, flags);
-    Enable();
+    enableDispatch(SysBase);
     unlockLibrary(state);
 
     return result;
 }
 
-static void freeVectors(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void freeVectors(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
 
-    Disable();
+    disableDispatch(SysBase);
     freeInterruptVectors(SysBase, &state->hosts.catalog, board);
-    Enable();
+    enableDispatch(SysBase);
     unlockLibrary(state);
 }
 
-static LONG addVector(struct pci_dev* board asm("a0"), ULONG vector asm("d0"), struct Interrupt* server asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static LONG addVector(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG vector PCI_REG("d0"),
+    struct Interrupt* server PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
 
-    Disable();
+    disableDispatch(SysBase);
 
     LONG result = addInterruptVectorServer(SysBase, &state->hosts.catalog, board, vector, server);
 
-    Enable();
+    enableDispatch(SysBase);
     unlockLibrary(state);
 
     return result;
 }
 
-static void remVector(struct pci_dev* board asm("a0"), ULONG vector asm("d0"), struct Interrupt* server asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static void remVector(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG vector PCI_REG("d0"),
+    struct Interrupt* server PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
 
-    Disable();
+    disableDispatch(SysBase);
     remInterruptVectorServer(&state->hosts.catalog, board, vector, server);
-    Enable();
+    enableDispatch(SysBase);
     unlockLibrary(state);
 }
 
 // ISR-callable operations must never wait for a task-owned semaphore.
-static BOOL maskVector(struct pci_dev* board asm("a0"), ULONG vector asm("d0"), struct PciLibraryBase* base asm("a6"))
+static BOOL maskVector(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG vector PCI_REG("d0"))
 {
-    return maskInterruptVector(&base->shared->pci.hosts.catalog, board, vector, TRUE);
+    return maskInterruptVector(&pciState(self)->hosts.catalog, board, vector, TRUE);
 }
 
-static BOOL unmaskVector(struct pci_dev* board asm("a0"), ULONG vector asm("d0"), struct PciLibraryBase* base asm("a6"))
+static BOOL unmaskVector(PCI_SELF, struct pci_dev* board PCI_REG("a0"), ULONG vector PCI_REG("d0"))
 {
-    return maskInterruptVector(&base->shared->pci.hosts.catalog, board, vector, FALSE);
+    return maskInterruptVector(&pciState(self)->hosts.catalog, board, vector, FALSE);
 }
 
-static ULONG vectorType(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static ULONG vectorType(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    return getInterruptVectorType(&base->shared->pci.hosts.catalog, board);
+    return getInterruptVectorType(&pciState(self)->hosts.catalog, board);
 }
 
-static BOOL checkIntx(struct pci_dev* board asm("a0"), BOOL mask asm("d0"), struct PciLibraryBase* base asm("a6"))
+static BOOL checkIntx(PCI_SELF, struct pci_dev* board PCI_REG("a0"), BOOL mask PCI_REG("d0"))
 {
-    return checkCatalogIntxMask(&base->shared->pci.hosts.catalog, board, mask);
+    return checkCatalogIntxMask(&pciState(self)->hosts.catalog, board, mask);
 }
 
-static LONG preferMsi(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static LONG preferMsi(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     LONG result = PCIE_ERR_INVAL;
 
@@ -645,9 +699,9 @@ static LONG preferMsi(struct pci_dev* board asm("a0"), struct PciLibraryBase* ba
     return result;
 }
 
-static void preferIntx(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void preferIntx(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
 
     if (device) {
@@ -657,20 +711,20 @@ static void preferIntx(struct pci_dev* board asm("a0"), struct PciLibraryBase* b
     unlockLibrary(state);
 }
 
-static void maskLegacy(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void maskLegacy(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    maskVector(board, 0, base);
+    maskVector(self, board, 0);
 }
 
-static void unmaskLegacy(struct pci_dev* board asm("a0"), struct PciLibraryBase* base asm("a6"))
+static void unmaskLegacy(PCI_SELF, struct pci_dev* board PCI_REG("a0"))
 {
-    unmaskVector(board, 0, base);
+    unmaskVector(self, board, 0);
 }
 
-static BOOL addLegacyServer(struct Interrupt* server asm("a0"), struct pci_dev* board asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static BOOL addLegacyServer(PCI_SELF, struct Interrupt* server PCI_REG("a0"),
+    struct pci_dev* board PCI_REG("a1"))
 {
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
     struct PciDevice* device = catalogDevice(&state->hosts.catalog, board);
     BOOL result = FALSE;
@@ -678,7 +732,7 @@ static BOOL addLegacyServer(struct Interrupt* server asm("a0"), struct pci_dev* 
     if (device && device->board.irq && server) {
         ULONG flags = PCI_IRQ_INTX | (device->prefer_msi ? PCI_IRQ_MSI : 0);
 
-        Disable();
+        disableDispatch(SysBase);
 
         if (allocateInterruptVectors(SysBase, state->interrupt_base, &state->hosts.catalog, board, 1, 1, flags) > 0) {
             result = addInterruptVectorServer(SysBase, &state->hosts.catalog, board, 0, server) == PCIE_OK;
@@ -688,7 +742,7 @@ static BOOL addLegacyServer(struct Interrupt* server asm("a0"), struct pci_dev* 
             }
         }
 
-        Enable();
+        enableDispatch(SysBase);
     }
 
     unlockLibrary(state);
@@ -696,25 +750,30 @@ static BOOL addLegacyServer(struct Interrupt* server asm("a0"), struct pci_dev* 
     return result;
 }
 
-static void remLegacyServer(struct Interrupt* server asm("a0"), struct pci_dev* board asm("a1"),
-    struct PciLibraryBase* base asm("a6"))
+static void remLegacyServer(PCI_SELF, struct Interrupt* server PCI_REG("a0"),
+    struct pci_dev* board PCI_REG("a1"))
 {
     if (!server) {
         return;
     }
 
-    struct PciState* state = lockLibrary(base);
+    struct PciState* state = lockLibrary(self);
     struct ExecBase* SysBase = state->exec_base;
 
-    Disable();
+    disableDispatch(SysBase);
     remInterruptVectorServer(&state->hosts.catalog, board, 0, server);
     freeInterruptVectors(SysBase, &state->hosts.catalog, board);
-    Enable();
+    enableDispatch(SysBase);
     unlockLibrary(state);
 }
 
+#ifdef __amigaos4__
+const APTR pciMethods[] = {
+    (APTR)obtainInterface, (APTR)releaseInterface, NULL, NULL,
+#else
 static const APTR function_table[] = {
     (APTR)libOpen, (APTR)libClose, (APTR)libExpunge, (APTR)libNull,
+#endif
     (APTR)pciBus, (APTR)inputByte, (APTR)outputByte, (APTR)inputWord, (APTR)outputWord,
     (APTR)inputLong, (APTR)outputLong, (APTR)copyMemory, (APTR)copyMemory, (APTR)copyMemory,
     (APTR)findDevice, (APTR)findClass, (APTR)findSlot,
@@ -732,6 +791,10 @@ static const APTR function_table[] = {
     (APTR)allocVectors, (APTR)freeVectors, (APTR)addVector, (APTR)remVector,
     (APTR)maskVector, (APTR)unmaskVector, (APTR)vectorType, (APTR)-1
 };
+#ifdef __amigaos4__
+_Static_assert(sizeof(pciMethods) - sizeof(APTR) == sizeof(struct PCIEIFace) - offsetof(struct PCIEIFace, Obtain),
+    "PCI native table must match the SDK");
+#else
 _Static_assert(sizeof(function_table) / sizeof(*function_table) == 64, "PCI vector table must end at -378");
 
 static struct Library* residentInit(ULONG seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
@@ -784,3 +847,4 @@ static struct Library* residentInit(ULONG seglist asm("a0"), struct ExecBase* Sy
 
     return library;
 }
+#endif

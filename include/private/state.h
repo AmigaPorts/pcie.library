@@ -9,7 +9,7 @@
 struct PciState {
     struct ExecBase* exec_base;
     APTR tree_base, root;
-    struct Library* interrupt_base;
+    PciInterruptProvider* interrupt_base;
     struct SignalSemaphore semaphore;
     struct PciHosts hosts;
 };
