@@ -407,6 +407,7 @@ static BOOL applyAssignments(struct Assignment* assignments)
             bar->address = a->address;
             bar->config = a->address | (bar->config & 15);
             a->device->board.base_address[a->index] = a->logical;
+            a->device->board.base_size[a->index] = (ULONG)bar->mask;
             a->device->mappings.bars[a->index] = a->logical;
         }
     }

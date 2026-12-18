@@ -21,12 +21,11 @@ BOOL prepareDeviceResources(APTR tree_base, APTR bridge, struct PciDevice* devic
         return FALSE;
     }
 
-    // Commit only after validating every interval. The public ABI retains the
-    // low sizing-response word, not a decoded size. A 64-bit BAR's upper slot
-    // remains empty; the full response stays in the private resource record.
+    // As in bcmpcie.library, a public BAR slot stays empty until mapped.
+    // The allocator still needs the full sizing response in the private record.
     for (unsigned i = 0; i < 6; ++i) {
         device->board.base_address[i] = mappings.bars[i];
-        device->board.base_size[i] = resources->bars[i].size ? (ULONG)resources->bars[i].mask : 0;
+        device->board.base_size[i] = mappings.bars[i] ? (ULONG)resources->bars[i].mask : 0;
     }
 
     device->resources = *resources;
