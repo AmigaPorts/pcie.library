@@ -278,11 +278,9 @@ static BOOL translate(struct AcpiDma* state, APTR key, uint64_t start, uint64_t 
     return FALSE; // Truncated/missing EndTag.
 }
 
-BOOL collectAcpiDma(APTR DeviceTreeBase, APTR bridge,
-    BOOL (*sink)(APTR, uint64_t, uint64_t, uint64_t), APTR context)
+BOOL checkDirectDma(APTR DeviceTreeBase, APTR bridge, APTR* namespace_key)
 {
-    if (!DeviceTreeBase || !bridge || !sink ||
-        !matches(DeviceTreeBase, bridge, "compatible", "pci-host-ecam-generic")) {
+    if (!DeviceTreeBase || !bridge || !namespace_key) {
         return FALSE;
     }
 
@@ -305,8 +303,20 @@ BOOL collectAcpiDma(APTR DeviceTreeBase, APTR bridge,
 
     APTR acpi = dtFindCompatible(DeviceTreeBase, root, NULL, "emu68,acpi-namespace");
 
-    if (!acpi || DT_GetParent(acpi) != root ||
-        dtFindCompatible(DeviceTreeBase, root, acpi, "emu68,acpi-namespace") || !directDma(DeviceTreeBase, acpi)) {
+    if (acpi && (DT_GetParent(acpi) != root ||
+        dtFindCompatible(DeviceTreeBase, root, acpi, "emu68,acpi-namespace") || !directDma(DeviceTreeBase, acpi))) {
+        return FALSE;
+    }
+
+    *namespace_key = acpi;
+    return TRUE;
+}
+
+BOOL collectAcpiDma(APTR DeviceTreeBase, APTR bridge, APTR acpi,
+    BOOL (*sink)(APTR, uint64_t, uint64_t, uint64_t), APTR context)
+{
+    if (!DeviceTreeBase || !bridge || !acpi || !sink ||
+        !matches(DeviceTreeBase, bridge, "compatible", "pci-host-ecam-generic")) {
         return FALSE;
     }
 

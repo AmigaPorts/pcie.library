@@ -180,10 +180,17 @@ static BOOL collect(struct DmaDiscovery* state, APTR bridge)
         return FALSE;
     }
 
+    // Fixed windows describe bus addresses even when an IOMMU translates them.
+    APTR acpi;
+
+    if (!checkDirectDma(DeviceTreeBase, bridge, &acpi)) {
+        return FALSE;
+    }
+
     APTR property = DT_FindProperty(bridge, (CONST_STRPTR)"dma-ranges");
 
     if (!property) {
-        return collectAcpiDma(DeviceTreeBase, bridge, addRam, state);
+        return collectAcpiDma(DeviceTreeBase, bridge, acpi, addRam, state);
     }
 
     ULONG length = DT_GetPropLen(property), stride = 4 * (5 + pac);
