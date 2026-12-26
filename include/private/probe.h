@@ -12,10 +12,11 @@ struct PciResources {
     // Pending catalog only. Zero slots outside the host windows that
     // cannot receive a placement and are not required by a capability.
     UBYTE skip_zero;
-    // Keep the status offsets and PMCSR PowerState from the read-only
-    // pass until the pending assignment is replaced by sized resources.
+    // Keep the status and message capability offsets and PMCSR PowerState
+    // until the pending assignment is replaced by sized resources.
     UBYTE device_status;
     UBYTE power_control, power_state;
+    UBYTE msi, msix;
     // Nonzero for an inactive expansion ROM left unsized by discovery.
     // Preserve its register separately from known, sized resources.
     ULONG disabled_rom;
@@ -90,13 +91,20 @@ struct PciProbe {
     ULONG device, identity, header, command;
     UBYTE device_status;
     UBYTE power_control, power_state;
+    UBYTE msi, msix;
 };
 
-// Check for power transitions even on conventional PCI functions without
-// PCIe Device Status. Neither check establishes exclusive access.
+static inline BOOL hasProbeChecks(const struct PciProbe* function)
+{
+    return function->device_status || function->power_control || function->msi || function->msix;
+}
+
+// Enabled message interrupts, power changes and pending requests prevent
+// sizing. Passing these checks cannot establish exclusive access.
+BOOL readProbeCapabilities(struct PciProbe* function);
 BOOL prepareProbe(struct PciProbe* function);
 BOOL probeRequestsIdle(const struct PciProbe* function);
-BOOL sameProbePower(const struct PciProbe* function);
+BOOL sameProbeState(const struct PciProbe* function);
 
 BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, struct PciBarSnapshot* snapshot);
 // Catalog discovery never sizes an unassigned expansion ROM. Pass NULL

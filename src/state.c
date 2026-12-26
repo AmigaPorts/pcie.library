@@ -155,7 +155,7 @@ static BOOL pendingProbesIdle(const struct PciCatalog* catalog)
     for (const struct PciDevice* device = catalog->first; device; device = device->next) {
         const struct PciResources* saved = &device->resources;
 
-        if (device->resources_prepared || (!saved->device_status && !saved->power_control)) {
+        if (device->resources_prepared) {
             continue;
         }
 
@@ -164,10 +164,12 @@ static BOOL pendingProbesIdle(const struct PciCatalog* catalog)
             .device = device->info.function.device,
             .device_status = saved->device_status,
             .power_control = saved->power_control,
-            .power_state = saved->power_state
+            .power_state = saved->power_state,
+            .msi = saved->msi,
+            .msix = saved->msix
         };
 
-        if (!probeRequestsIdle(&probe)) {
+        if (hasProbeChecks(&probe) && !probeRequestsIdle(&probe)) {
             return FALSE;
         }
     }

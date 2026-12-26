@@ -15,22 +15,22 @@ static BOOL seenHeader(const ULONG* visited, ULONG offset)
     return (visited[index >> 5] & (1UL << (index & 31))) != 0;
 }
 
-static BOOL walkConventional(const struct PciConfig* config, ULONG device, UBYTE capability,
-    ULONG* result, ULONG* available)
+struct Capability {
+    UBYTE id, offset, available;
+};
+
+// The public lookup stops at its first match. For sizing, collect all
+// requested headers in one walk and reject ambiguous register locations.
+static BOOL walkConventional(const struct PciConfig* config, ULONG device,
+    struct Capability* wanted, unsigned count, BOOL first_only)
 {
     ULONG status, header, offset;
-    ULONG found = 0;
 
-    if (!result || !present(config, device) || !readConfig(config, device, 6, 2, &status)) {
+    if (!present(config, device) || !readConfig(config, device, 6, 2, &status)) {
         return FALSE;
     }
 
     if (!(status & 16)) {
-        *result = 0;
-        if (available) {
-            *available = 0;
-        }
-
         return TRUE;
     }
 
@@ -68,25 +68,30 @@ static BOOL walkConventional(const struct PciConfig* config, ULONG device, UBYTE
             return FALSE;
         }
 
-        if ((value & 255) == capability) {
-            if (!available) {
-                *result = offset;
-                return TRUE;
+        for (unsigned i = 0; i < count; ++i) {
+            if ((value & 255) != wanted[i].id) {
+                continue;
             }
 
-            if (found) {
+            if (wanted[i].offset) {
                 return FALSE;
             }
 
-            found = offset;
+            wanted[i].offset = offset;
+            if (first_only) {
+                return TRUE;
+            }
+
+            break;
         }
 
         offset = value >> 8;
     }
 
-    if (available) {
+    for (unsigned i = 0; i < count; ++i) {
         // The next link can point backwards. Check every visited header
         // before treating configuration bytes as a BAR descriptor.
+        ULONG found = wanted[i].offset;
         ULONG end = found;
         if (found) {
             do {
@@ -94,23 +99,57 @@ static BOOL walkConventional(const struct PciConfig* config, ULONG device, UBYTE
             } while (end < 256 && !seenHeader(visited, end));
         }
 
-        *available = end - found;
+        wanted[i].available = end - found;
     }
-
-    *result = found;
 
     return TRUE;
 }
 
 BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* result)
 {
-    return walkConventional(config, device, capability, result, NULL);
+    struct Capability entry = {.id = capability};
+    if (!result || !walkConventional(config, device, &entry, 1, TRUE)) {
+        return FALSE;
+    }
+
+    *result = entry.offset;
+    return TRUE;
 }
 
 BOOL readBarCapability(const struct PciConfig* config, ULONG device, UBYTE capability,
     ULONG* result, ULONG* available)
 {
-    return available && walkConventional(config, device, capability, result, available);
+    struct Capability entry = {.id = capability};
+    if (!result || !available || !walkConventional(config, device, &entry, 1, FALSE)) {
+        return FALSE;
+    }
+
+    *result = entry.offset;
+    *available = entry.available;
+    return TRUE;
+}
+
+BOOL readProbeCapabilities(struct PciProbe* function)
+{
+    enum { POWER, EXPRESS, MSI, MSIX, COUNT };
+    struct Capability entries[COUNT] = {
+        [POWER] = {.id = 0x01}, [EXPRESS] = {.id = 0x10},
+        [MSI] = {.id = 0x05}, [MSIX] = {.id = 0x11}
+    };
+
+    // Message Control is in the header dword. PMCSR and Device Status
+    // must fit before the nearest higher capability header.
+    if (!walkConventional(function->config, function->device, entries, COUNT, FALSE) ||
+        (entries[POWER].offset && entries[POWER].available < 8) ||
+        (entries[EXPRESS].offset && entries[EXPRESS].available < 12)) {
+        return FALSE;
+    }
+
+    function->power_control = entries[POWER].offset ? entries[POWER].offset + 4 : 0;
+    function->device_status = entries[EXPRESS].offset ? entries[EXPRESS].offset + 10 : 0;
+    function->msi = entries[MSI].offset;
+    function->msix = entries[MSIX].offset;
+    return TRUE;
 }
 
 ULONG findCapability(const struct PciConfig* config, ULONG device, UBYTE capability)

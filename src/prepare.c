@@ -59,8 +59,9 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
     // Retain the original record unless the entire function still matches.
     const struct PciFunction* info = &device->info.function;
     const struct PciProbe function = {
-        device->config, info->device, (ULONG)info->device_id << 16 | info->vendor_id,
-        info->header_type, device->info.command, 0, 0, 0
+        .config = device->config, .device = info->device,
+        .identity = (ULONG)info->device_id << 16 | info->vendor_id,
+        .header = info->header_type, .command = device->info.command
     };
 
     if (!sameConfiguration(&function, saved)) {
@@ -126,7 +127,7 @@ static BOOL validBridgeBuses(const struct PciConfig* config, ULONG slot, ULONG n
 }
 
 // A later pass must not adopt a new power state or silently lose a
-// status check while preparing this function or its upstream bridge.
+// status or message check while preparing a function or its bridge.
 static BOOL prepareCatalogProbe(const struct PciDevice* device, struct PciProbe* probe)
 {
     const struct PciResources* saved = &device->resources;
@@ -137,6 +138,7 @@ static BOOL prepareCatalogProbe(const struct PciDevice* device, struct PciProbe*
 
     return device->resources_prepared || !saved->count ||
         (probe->device_status == saved->device_status && probe->power_control == saved->power_control &&
+            probe->msi == saved->msi && probe->msix == saved->msix &&
             (!probe->power_control || probe->power_state == saved->power_state));
 }
 
@@ -369,7 +371,9 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     }
 
     ULONG disabled = command & ~(ULONG)snapshot.probe_decode, observed;
-    const struct PciProbe original = {config, slot, identity, header, command, 0, 0, 0};
+    const struct PciProbe original = {
+        .config = config, .device = slot, .identity = identity, .header = header, .command = command
+    };
     struct PciProbe function = original;
     function.command = disabled;
 
@@ -386,7 +390,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     // decode bits already clear. The actual probe takes a fresh snapshot.
     if (!allow_probe || (command & 3)) {
         if (!sameConfiguration(&original, &snapshot) || !probeRequestsIdle(&function) ||
-            ((function.device_status || function.power_control) && !sameConfiguration(&original, &snapshot))) {
+            (hasProbeChecks(&function) && !sameConfiguration(&original, &snapshot))) {
             return FALSE;
         }
     }
@@ -395,6 +399,8 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         resources.device_status = function.device_status;
         resources.power_control = function.power_control;
         resources.power_state = function.power_state;
+        resources.msi = function.msi;
+        resources.msix = function.msix;
         device->resources = resources;
         return TRUE;
     }
@@ -427,8 +433,9 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
 
     // Even an unavailable mapping must leave a successfully restored device in
     // its original decode state. It does not authorize reassignment or publication.
-    if (!restoreCommand(&function, command, &snapshot) || !mapped || !sameProbePower(&function) ||
-        ((command != disabled || function.power_control) && !sameConfiguration(&original, &snapshot))) {
+    if (!restoreCommand(&function, command, &snapshot) || !mapped || !sameProbeState(&function) ||
+        ((command != disabled || function.power_control || function.msi || function.msix) &&
+            !sameConfiguration(&original, &snapshot))) {
         return FALSE;
     }
 

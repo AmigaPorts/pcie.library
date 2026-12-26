@@ -17,12 +17,27 @@ static BOOL readPowerState(const struct PciProbe* function, UBYTE* state)
     return TRUE;
 }
 
-BOOL sameProbePower(const struct PciProbe* function)
+// Read the capability ID and Message Control together. Never disable a
+// previous owner's interrupts to make a probe possible. Function Mask
+// does not relinquish an enabled MSI-X table.
+static BOOL messagesDisabled(const struct PciProbe* function, UBYTE offset, UBYTE id, ULONG enable)
+{
+    ULONG header;
+
+    return !offset || (readConfig(function->config, function->device, offset, 4, &header) &&
+        (header & 255) == id && !(header & enable));
+}
+
+BOOL sameProbeState(const struct PciProbe* function)
 {
     UBYTE current;
 
-    return !function->power_control ||
-        (readPowerState(function, &current) && current == function->power_state);
+    if (function->power_control && (!readPowerState(function, &current) || current != function->power_state)) {
+        return FALSE;
+    }
+
+    return messagesDisabled(function, function->msi, 0x05, 0x00010000) &&
+        messagesDisabled(function, function->msix, 0x11, 0x80000000);
 }
 
 // PCI Express Device Status, bit 5. Outstanding non-posted requests
@@ -37,31 +52,19 @@ BOOL probeRequestsIdle(const struct PciProbe* function)
         return FALSE;
     }
 
-    return sameProbePower(function);
+    return sameProbeState(function);
 }
 
 BOOL prepareProbe(struct PciProbe* function)
 {
-    ULONG power, express, available;
-
-    // A second capability header can occupy the status dword even
-    // when the register offset fits in conventional configuration space.
-    if (!readBarCapability(function->config, function->device, 0x01, &power, &available) ||
-        (power && available < 8)) {
+    if (!readProbeCapabilities(function)) {
         return FALSE;
     }
 
-    function->power_control = power ? power + 4 : 0;
-    if (power && !readPowerState(function, &function->power_state)) {
+    if (function->power_control && !readPowerState(function, &function->power_state)) {
         return FALSE;
     }
 
-    if (!readBarCapability(function->config, function->device, 0x10, &express, &available) ||
-        (express && available < 12)) {
-        return FALSE;
-    }
-
-    function->device_status = express ? express + 10 : 0;
     return probeRequestsIdle(function);
 }
 
@@ -119,7 +122,7 @@ static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapsho
         if (!checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
             return FALSE;
         }
-    } else if (!function->device_status && !function->power_control) {
+    } else if (!hasProbeChecks(function)) {
         return TRUE;
     }
 
@@ -340,7 +343,7 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
         }
     }
 
-    if (function && !sameProbePower(function)) {
+    if (function && !sameProbeState(function)) {
         return FALSE;
     }
 
