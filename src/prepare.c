@@ -15,6 +15,49 @@ static BOOL hasPchXhciBar(const struct PciDevice* device, const struct PciBarSna
         !snapshot->shifts[0] && (snapshot->bars[0] & 15) == 4;
 }
 
+BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* snapshot)
+{
+    const struct PciFunction* function = &device->info.function;
+    ULONG slot = function->device;
+
+    if (!snapshotBars(device->config, slot, function->header_type, snapshot)) {
+        return FALSE;
+    }
+
+    // Restrict the PCH-H layout to the integrated AHCI function with
+    // all six BARs assigned. Leave placement and other controllers alone.
+    if (function->vendor_id != 0x8086 || function->device_id != 0xa102 ||
+        function->class_code != 0x010601 || (slot >> 8) != device->config->first_bus ||
+        snapshot->count != 6 || snapshot->rom) {
+        return TRUE;
+    }
+
+    const ULONG* bars = snapshot->bars;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (snapshot->shifts[i] || !bars[i]) {
+            return TRUE;
+        }
+    }
+
+    if (((bars[0] | bars[1] | bars[5]) & 15) ||
+        (bars[2] & 3) != 1 || bars[2] == 1 || (bars[3] & 3) != 1 || bars[3] == 1 ||
+        (bars[4] & 0xffff001f) != 1 || bars[4] == 1) {
+        return TRUE;
+    }
+
+    // SATAGC.SMS must still select AHCI. MSS=3 and ASSEL=7 are reserved.
+    ULONG control;
+    if (!checkCatalogFunction(device) || !readConfig(device->config, slot, 0x9c, 4, &control) ||
+        (control & 0x10000) || (control & 0x18) == 0x18 || (control & 7) == 7) {
+        return FALSE;
+    }
+
+    snapshot->sata_layout = PCH_SATA_VALID | (control & 31);
+    snapshot->memory_probes = 0;
+    snapshot->probe_decode = 1;
+    return TRUE;
+}
+
 static BOOL sameAssignments(const struct PciBarSnapshot* saved, const struct PciBarSnapshot* current)
 {
     if (saved->count != current->count || saved->rom != current->rom) {
@@ -40,6 +83,7 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
     return readConfig(config, slot, 0, 4, &identity) && identity == function->identity &&
         readConfig(config, slot, 14, 1, &header) && header == function->header &&
         snapshotBars(config, slot, header, &current) && sameAssignments(saved, &current) &&
+        sameSataLayout(config, slot, saved->sata_layout) &&
         sameProbeClass(function) &&
         readConfig(config, slot, 4, 2, &command) && command == function->command && command != 0xffff;
 }
@@ -61,6 +105,11 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
 
     unsigned resizable = 0;
     for (unsigned i = 0; i < saved->count; ++i) {
+        ULONG mask = saved->sata_layout ? pchSataMask(saved->sata_layout, i) : 0;
+        if (mask && resources->bars[i].mask != mask) {
+            return FALSE;
+        }
+
         if (saved->shifts[i]) {
             if (resources->bars[i].size != (UINT64_C(1) << saved->shifts[i])) {
                 return FALSE;
@@ -88,6 +137,7 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
     }
 
     pending.resources.resizable = resizable;
+    pending.resources.sata_layout = saved->sata_layout;
     *device = pending;
     return TRUE;
 }
@@ -117,7 +167,8 @@ static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const
 
         // A BAR checked earlier can change while a later BAR is sized or
         // mapped. Never re-enable decoding over a different assignment.
-        if (observed != function->command || !sameAssignments(saved, &current)) {
+        if (observed != function->command || !sameAssignments(saved, &current) ||
+            !sameSataLayout(config, slot, saved->sata_layout)) {
             return FALSE;
         }
 
@@ -200,16 +251,25 @@ static BOOL checkBridgeRequests(const struct PciCatalog* catalog, const struct P
 }
 
 // Retain the register values for revalidation, including the upper dword
-// and disabled ROM. Only a live Resizable BAR supplies a length here.
+// and disabled ROM. Keep lengths supplied by the device for preflight.
 static BOOL checkAssignedBases(const struct PciCatalog* catalog, const struct PciDevice* device,
     const struct PciBarSnapshot* snapshot, struct PciResources* bounds)
 {
-    *bounds = (struct PciResources){.count = snapshot->count};
+    *bounds = (struct PciResources){.count = snapshot->count, .sata_layout = snapshot->sata_layout};
 
     for (unsigned i = 0; i < snapshot->count; ++i) {
         struct PciBar* bar = &bounds->bars[i];
         ULONG low = snapshot->bars[i];
         unsigned shift = snapshot->shifts[i];
+        ULONG mask = snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, i) : 0;
+
+        if (mask) {
+            if (!decodeBar(low, 0, mask, 0, bar)) {
+                return FALSE;
+            }
+
+            continue;
+        }
 
         bar->config = low;
         bar->address = low & (low & 1 ? ~3U : ~15U);
@@ -236,7 +296,8 @@ static BOOL checkAssignedBases(const struct PciCatalog* catalog, const struct Pc
     // Do not probe a changed assignment even if it is still disjoint.
     const struct PciResources* saved = &device->resources;
     if (!device->resources_prepared && saved->count) {
-        if (saved->count != bounds->count || saved->rom.config != bounds->rom.config) {
+        if (saved->count != bounds->count || saved->rom.config != bounds->rom.config ||
+            saved->sata_layout != bounds->sata_layout) {
             return FALSE;
         }
 
@@ -343,7 +404,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     ULONG command = device->info.command;
     struct PciBarSnapshot snapshot;
 
-    if (!snapshotBars(config, slot, header, &snapshot) ||
+    if (!snapshotDeviceBars(device, &snapshot) ||
         (snapshot.count == 2 && !sameForwarding(&device->info.forwarding, &snapshot.forwarding))) {
         return FALSE;
     }

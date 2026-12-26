@@ -175,7 +175,7 @@ static BOOL checkBarRange(struct PciResources* resources, unsigned index, ULONG 
 
     struct PciBar* bar = &resources->bars[index];
 
-    if (complete || (resources->resizable & (1U << index))) {
+    if (complete || bar->mask || (resources->resizable & (1U << index))) {
         return end <= bar->size;
     }
 

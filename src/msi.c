@@ -147,8 +147,8 @@ static BOOL boundTable(struct PciResources* bounds, unsigned index, ULONG offset
     uint64_t end = (uint64_t)offset + bytes;
 
     // Both arrays can select the same BAR. Extend only the lower bound,
-    // never a size already reported by a live Resizable BAR capability.
-    if (bounds->resizable & (1U << index)) {
+    // never a size already reported by the controller.
+    if (bar->mask || (bounds->resizable & (1U << index))) {
         return end <= bar->size;
     }
 

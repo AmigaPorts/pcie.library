@@ -17,6 +17,8 @@ struct PciResources {
     UBYTE device_status;
     UBYTE power_control, power_state;
     UBYTE msi, msix;
+    // Intel PCH AHCI size selectors retained across catalog passes.
+    UBYTE sata_layout;
     // Nonzero for an inactive expansion ROM left unsized by discovery.
     // Preserve its register separately from known, sized resources.
     ULONG disabled_rom;
@@ -84,7 +86,22 @@ struct PciBarSnapshot {
     UBYTE memory_probes;
     // Retain a disabled ROM's register for revalidation without sizing it.
     UBYTE skip_rom;
+    UBYTE sata_layout;
 };
+
+// SATAGC bits 4:0 can all be zero. Keep a separate validity bit and
+// check the operating mode along with both size fields on every read.
+#define PCH_SATA_VALID 0x80
+
+static inline BOOL sameSataLayout(const struct PciConfig* config, ULONG device, UBYTE layout)
+{
+    ULONG value;
+
+    return !layout || (readConfig(config, device, 0x9c, 4, &value) &&
+        (value & 0x1001f) == (layout & 31));
+}
+
+ULONG pchSataMask(UBYTE layout, unsigned index);
 
 struct PciProbe {
     const struct PciConfig* config;

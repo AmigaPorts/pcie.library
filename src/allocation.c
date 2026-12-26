@@ -373,7 +373,7 @@ static BOOL sameFunction(const struct PciDevice* d)
         }
     }
 
-    return checkCatalogFunction(d);
+    return checkCatalogFunction(d) && sameSataLayout(d->config, slot, d->resources.sata_layout);
 }
 
 static BOOL matchesAddress(const struct PciDevice* d, unsigned index, uint64_t value)

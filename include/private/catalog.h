@@ -130,6 +130,9 @@ BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciD
 // and enabled ROM. Check pending bases first, then the sized ranges.
 BOOL checkPciBarRoutes(const struct PciCatalog* catalog, const struct PciConfig* config);
 
+// Include controller-specific size selectors in the catalog snapshot.
+BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* snapshot);
+
 // Recheck the live function and all assignments after address translation.
 // Never fall back to probing a stale firmware description.
 BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* device,

@@ -724,7 +724,7 @@ BOOL prepareFirmwareBars(APTR DeviceTreeBase, APTR bridge, const struct PciConfi
             struct PciBarSnapshot snapshot;
             struct PciResources resources;
 
-            if (!snapshotBars(config, function->device, function->header_type, &snapshot) ||
+            if (!snapshotDeviceBars(device, &snapshot) ||
                 !decodeNode(DeviceTreeBase, reg, addresses, &snapshot, &resources) ||
                 !forwardsAssignments(DeviceTreeBase, bus, bridge, addresses)) {
                 return FALSE;

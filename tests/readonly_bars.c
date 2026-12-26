@@ -8,6 +8,7 @@ static unsigned writes;
 static enum PciAddressResult zero;
 static ULONG change_on_map;
 static BOOL conflict, firmware;
+static unsigned change_after;
 
 BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG* value)
 {
@@ -28,12 +29,27 @@ BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsi
 BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG value)
 {
     (void)config;
-    (void)device;
-    (void)offset;
-    (void)width;
-    (void)value;
     ++writes;
-    return FALSE;
+
+    // The AHCI fixture permits only I/O decode changes and two I/O
+    // BAR probes. All other tests require zero configuration writes.
+    if (device || registers[0] != 0xa1028086) {
+        return FALSE;
+    }
+
+    if (offset == 4 && width == 2 && (value == 6 || value == 7)) {
+        registers[1] = value;
+    } else if (width == 4 && registers[1] == 6 && (offset == 0x18 || offset == 0x1c)) {
+        registers[offset / 4] = (value & (offset == 0x18 ? 0xfff8 : 0xfffc)) | 1;
+    } else {
+        return FALSE;
+    }
+
+    if (writes == change_after) {
+        registers[0x9c / 4] ^= 1;
+    }
+
+    return TRUE;
 }
 
 // One function, normally with no firmware assignments or window at zero.
@@ -64,6 +80,11 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
 {
     (void)tree;
     (void)host;
+
+    if (registers[0] == 0xa1028086 && base && size) {
+        *address = (ULONG)base;
+        return PCI_ADDRESS_MAPPED;
+    }
 
     if ((space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) && size == 0x10000) ||
         ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000)) {
@@ -301,6 +322,70 @@ static BOOL checkPchXhci(unsigned scenario)
         bar->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000);
 }
 
+// Synthetic assignments aligned for every valid MSS and ASSEL value.
+static BOOL checkPchSata(ULONG control, unsigned change)
+{
+    static const ULONG table_sizes[] = {32768, 16384, 8192};
+    static const ULONG abar_sizes[] = {2048, 16384, 32768, 65536, 131072, 262144, 524288};
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0xa102, .class_code = 0x010601},
+        .info.command = 7
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x01060100, 0);
+    registers[0] = 0xa1028086;
+    registers[1] = 7;
+    registers[4] = 0x81000000;
+    registers[5] = 0x81200000;
+    registers[6] = 0x5041;
+    registers[7] = 0x5049;
+    registers[8] = 0x5021;
+    registers[9] = 0x81400000;
+    registers[12] = 0;
+    registers[0x9c / 4] = control;
+    writes = 0;
+    change_after = change;
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    unsigned table = (control >> 3) & 3;
+    unsigned abar = control & 7;
+
+    if ((control & 0x10000) || table == 3 || abar == 7) {
+        return !ready && !writes && !device.resources_prepared;
+    }
+
+    if (!ready || writes || device.resources_prepared || device.resources.resizable ||
+        device.resources.bars[0].size != table_sizes[table] || device.resources.bars[1].size != 256 ||
+        device.resources.bars[4].mask != 0xffe1 || device.resources.bars[5].size != abar_sizes[abar]) {
+        return FALSE;
+    }
+
+    if (change == 7) {
+        // Change the selector between preflight and sizing.
+        registers[0x9c / 4] ^= 1;
+    }
+
+    ready = prepareAssignedDevice(&config, &catalog, &catalog, &device.board);
+    if (registers[6] != 0x5041 || registers[7] != 0x5049) {
+        return FALSE;
+    }
+
+    if (change) {
+        // A mask already written must still be restored.
+        unsigned expected = change == 7 ? 0 : change + (change == 2 || change == 4);
+        return !ready && !device.resources_prepared && writes == expected;
+    }
+
+    return ready && device.resources_prepared && !device.resources.resizable && writes == 6 &&
+        registers[1] == 7 && device.board.base_size[0] == ~(table_sizes[table] - 1) &&
+        device.board.base_size[1] == 0xffffff00 && device.board.base_size[2] == 0xfff9 &&
+        device.board.base_size[3] == 0xfffd && device.board.base_size[4] == 0xffe1 &&
+        device.resources.bars[5].size == abar_sizes[abar];
+}
+
 int main(void)
 {
     const ULONG messages[] = {0x00010005, 0x80000011, 0xc0000011};
@@ -326,6 +411,22 @@ int main(void)
     for (unsigned scenario = 0; scenario < 14; ++scenario) {
         if (!checkPchXhci(scenario)) {
             return 50 + scenario;
+        }
+    }
+
+    for (unsigned control = 0; control < 32; ++control) {
+        if (!checkPchSata(control, 0)) {
+            return 70 + control;
+        }
+    }
+
+    if (!checkPchSata(0x10000, 0)) {
+        return 102;
+    }
+
+    for (unsigned change = 1; change <= 7; ++change) {
+        if (!checkPchSata(0x10, change)) {
+            return 102 + change;
         }
     }
 

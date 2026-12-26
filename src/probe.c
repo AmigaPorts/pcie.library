@@ -153,7 +153,8 @@ static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapsho
     }
 
     return probeRequestsIdle(function) && sameProbeClass(function) &&
-        sameOtherBars(function, snapshot, offset, wide) && sameTarget(function, offset, low, high, wide);
+        sameOtherBars(function, snapshot, offset, wide) && sameTarget(function, offset, low, high, wide) &&
+        sameSataLayout(function->config, function->device, snapshot->sata_layout);
 }
 
 static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,
@@ -249,6 +250,7 @@ BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, st
     snapshot->probe_decode = snapshot->rom ? 2 : 0;
     snapshot->memory_probes = 0;
     snapshot->skip_rom = FALSE;
+    snapshot->sata_layout = 0;
     unsigned memory = 0;
 
     for (unsigned i = 0; i < count; ++i) {
@@ -312,6 +314,28 @@ BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, st
     return TRUE;
 }
 
+// Intel 100 Series/C230 PCH-H, 332691-001EN sections 14.1.10-13
+// and 14.1.26. BAR4 implements I/O address bits 15:5. The other
+// two I/O BARs still need their own size and decoder width probes.
+ULONG pchSataMask(UBYTE layout, unsigned index)
+{
+    unsigned table = (layout >> 3) & 3;
+    unsigned abar = layout & 7;
+
+    switch (index) {
+        case 0:
+            return ~((32768U >> table) - 1);
+        case 1:
+            return 0xffffff00;
+        case 4:
+            return 0xffe1;
+        case 5:
+            return abar ? ~((8192U << abar) - 1) : 0xfffff800;
+        default:
+            return 0;
+    }
+}
+
 static BOOL readResources(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
     struct PciResources* resources, BOOL include_unassigned_rom)
 {
@@ -328,7 +352,7 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
     const ULONG* saved = snapshot->bars;
     ULONG rom = snapshot->rom;
     ULONG rom_offset = snapshot->count == 2 ? 0x38 : 0x30;
-    struct PciResources result = {.count = snapshot->count};
+    struct PciResources result = {.count = snapshot->count, .sata_layout = snapshot->sata_layout};
 
     for (unsigned i = 0; i < result.count; ++i) {
         BOOL wide = (saved[i] & 7) == 4;
@@ -336,7 +360,8 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
             return FALSE;
         }
 
-        ULONG high = wide ? saved[i + 1] : 0, low_mask = 0, high_mask = 0;
+        ULONG high = wide ? saved[i + 1] : 0, high_mask = 0;
+        ULONG low_mask = snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, i) : 0;
 
         if (snapshot->shifts[i]) {
             // Preserve the hardware attributes and the complete 64-bit
@@ -347,8 +372,8 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
             result.resizable |= 1U << i;
         } else if (!saved[i] && !(snapshot->memory_probes & (1U << i))) {
             continue;
-        } else if (!function || !probeRegister(function, snapshot, 0x10 + 4 * i, saved[i], high, wide,
-                       0xffffffff, &low_mask, &high_mask)) {
+        } else if (!low_mask && (!function || !probeRegister(function, snapshot, 0x10 + 4 * i, saved[i], high, wide,
+                       0xffffffff, &low_mask, &high_mask))) {
             return FALSE;
         }
 
@@ -373,7 +398,8 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
         }
     }
 
-    if (function && (!sameProbeState(function) || !sameProbeClass(function))) {
+    if (function && (!sameProbeState(function) || !sameProbeClass(function) ||
+        !sameSataLayout(function->config, function->device, snapshot->sata_layout))) {
         return FALSE;
     }
 
