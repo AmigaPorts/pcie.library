@@ -91,6 +91,43 @@ static BOOL identifier(APTR DeviceTreeBase, APTR key, const char* name, const ch
     return !DT_FindProperty(key, (CONST_STRPTR)name) || integer(DeviceTreeBase, key, name, 8, value);
 }
 
+static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key)
+{
+    APTR property = DT_FindProperty(key, (CONST_STRPTR)"acpi,table");
+
+    if (!property) {
+        return FALSE;
+    }
+
+    const UBYTE* data = DT_GetPropValue(property);
+    ULONG size = DT_GetPropLen(property);
+
+    if (!data || size < 36 || little(data + 4, 4) != size) {
+        return FALSE;
+    }
+
+    ULONG signature = cell(data);
+
+    if (signature == UINT32_C(0x444d4152) || signature == UINT32_C(0x49565253) || // DMAR, IVRS
+        signature == UINT32_C(0x494f5254) || signature == UINT32_C(0x56494f54) || // IORT, VIOT
+        signature == UINT32_C(0x52494d54)) {
+        return FALSE;
+    }                                        // RIMT
+    if (signature != UINT32_C(0x46414353)) { // FACS has no checksum.
+        UBYTE sum = 0;
+
+        for (ULONG i = 0; i < size; ++i) {
+            sum += data[i];
+        }
+
+        if (sum) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 // _DMA describes fixed bridge windows, not an IOMMU's current translations.
 // Without an IOMMU backend, refuse remapping descriptions instead of treating
 // their RAM as identity DMA. Validate the complete table snapshot first so a
@@ -114,78 +151,58 @@ static BOOL directDma(APTR DeviceTreeBase, APTR root, APTR acpi)
         return FALSE;
     }
 
-    APTR key = NULL;
-    ULONG found = 0, seen = 0;
+    // Sibling order is unspecified. Check one bitmap of indices per
+    // pass without allocating memory or imposing a table count limit.
+    enum { INDEX_COUNT = 128 };
 
-    // Walk from the root so a table outside the namespace cannot look
-    // like an absent one, regardless of the order of the root's children.
-    while ((key = dtFindCompatible(DeviceTreeBase, root, key, "acpi,table"))) {
-        ULONG index;
+    for (ULONG first = 0; first < count;) {
+        ULONG seen[INDEX_COUNT / 32] = {0};
+        ULONG span = count - first < INDEX_COUNT ? count - first : INDEX_COUNT;
+        ULONG found = 0, matched = 0;
 
-        if (DT_GetParent(key) != tables || found == count ||
-            !integer(DeviceTreeBase, key, "acpi,index", 4, &index) || index >= count ||
-            DT_FindProperty(key, (CONST_STRPTR)"acpi,table-error")) {
-            return FALSE;
-        }
+        // The first pass checks every payload and catches detached
+        // records anywhere in the tree. Later passes only need indices.
+        APTR start = first ? tables : root;
+        APTR key = NULL;
 
-        // Sibling order is unspecified. Remember the first 32 indices
-        // without allocating memory or imposing a limit on table count.
-        if (index < 32) {
-            ULONG bit = 1UL << index;
+        while ((key = dtFindCompatible(DeviceTreeBase, start, key, "acpi,table"))) {
+            ULONG index;
 
-            if (seen & bit) {
+            if (DT_GetParent(key) != tables || found == count ||
+                !integer(DeviceTreeBase, key, "acpi,index", 4, &index) || index >= count ||
+                DT_FindProperty(key, (CONST_STRPTR)"acpi,table-error")) {
                 return FALSE;
             }
 
-            seen |= bit;
-        } else {
-            APTR previous = NULL;
+            ++found;
 
-            while ((previous = dtFindCompatible(DeviceTreeBase, tables, previous, "acpi,table")) != key) {
-                ULONG other;
-
-                if (!previous || !integer(DeviceTreeBase, previous, "acpi,index", 4, &other) || other == index) {
-                    return FALSE;
-                }
-            }
-        }
-
-        APTR property = DT_FindProperty(key, (CONST_STRPTR)"acpi,table");
-
-        if (!property) {
-            return FALSE;
-        }
-
-        const UBYTE* data = DT_GetPropValue(property);
-        ULONG size = DT_GetPropLen(property);
-
-        if (!data || size < 36 || little(data + 4, 4) != size) {
-            return FALSE;
-        }
-
-        ULONG signature = cell(data);
-
-        if (signature == UINT32_C(0x444d4152) || signature == UINT32_C(0x49565253) || // DMAR, IVRS
-            signature == UINT32_C(0x494f5254) || signature == UINT32_C(0x56494f54) || // IORT, VIOT
-            signature == UINT32_C(0x52494d54)) {
-            return FALSE;
-        }                                        // RIMT
-        if (signature != UINT32_C(0x46414353)) { // FACS has no checksum.
-            UBYTE sum = 0;
-
-            for (ULONG i = 0; i < size; ++i) {
-                sum += data[i];
-            }
-
-            if (sum) {
+            if (!first && !checkDmaTable(DeviceTreeBase, key)) {
                 return FALSE;
             }
+
+            if (index < first || index - first >= span) {
+                continue;
+            }
+
+            ULONG slot = index - first;
+            ULONG bit = 1UL << (slot & 31);
+
+            if (seen[slot / 32] & bit) {
+                return FALSE;
+            }
+
+            seen[slot / 32] |= bit;
+            ++matched;
         }
 
-        ++found;
+        if (found != count || matched != span) {
+            return FALSE;
+        }
+
+        first += span;
     }
 
-    return found == count;
+    return TRUE;
 }
 
 struct AcpiDma {
