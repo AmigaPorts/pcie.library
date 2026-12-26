@@ -543,21 +543,22 @@ static BOOL checkSataChange(unsigned step, unsigned index, ULONG mask)
         registers[1] == (step == 6 ? 7u : 6u) && registers[index] == expected;
 }
 
-static BOOL checkDisabledSataPorts(unsigned unassigned)
+static BOOL checkZeroSataPorts(unsigned zero_ports, ULONG command)
 {
     struct PciConfig config = {0};
     struct PciDevice device = {
         .config = &config,
         .info.function = {.vendor_id = 0x8086, .device_id = 0xa102, .class_code = 0x010601},
-        .info.command = 6
+        .info.command = command
     };
     struct PciCatalog catalog = {&device, &device, 1};
     const ULONG masks[] = {0xfff9, 0xfffd, 0xffe1};
+    unsigned expected_writes = (command & 1) ? 6 : 4;
     ULONG ports[3];
 
-    setupPchSata(0x10, 6);
+    setupPchSata(0x10, command);
     for (unsigned i = 0; i < 3; ++i) {
-        if (unassigned & (1U << i)) {
+        if (zero_ports & (1U << i)) {
             registers[6 + i] = 1;
         }
 
@@ -566,7 +567,7 @@ static BOOL checkDisabledSataPorts(unsigned unassigned)
 
     if (!prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board) || writes ||
         !prepareAssignedDevice(&config, &catalog, &catalog, &device.board) ||
-        !device.resources_prepared || writes != 4 || registers[1] != 6) {
+        !device.resources_prepared || writes != expected_writes || registers[1] != command) {
         return FALSE;
     }
 
@@ -641,9 +642,9 @@ int main(void)
         }
     }
 
-    for (unsigned unassigned = 1; unassigned < 8; ++unassigned) {
-        if (!checkDisabledSataPorts(unassigned)) {
-            return 122 + unassigned;
+    for (unsigned zero_ports = 1; zero_ports < 8; ++zero_ports) {
+        if (!checkZeroSataPorts(zero_ports, 6) || !checkZeroSataPorts(zero_ports, 7)) {
+            return 122 + zero_ports;
         }
     }
 

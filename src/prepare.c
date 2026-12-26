@@ -52,17 +52,13 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return TRUE;
     }
 
-    // With I/O decoding off, a zero port base does not require disabling
-    // memory decoding. BAR2 and BAR3 still need their own sizing probes.
-    if ((device->info.command & 1) && (bars[2] == 1 || bars[3] == 1 || bars[4] == 1)) {
-        return TRUE;
-    }
-
     if (!checkCatalogFunction(device) || !readSataLayout(device->config, slot, &snapshot->sata_layout) ||
         !snapshot->sata_layout) {
         return FALSE;
     }
 
+    // A zero port base does not change the memory layout. Only BAR2
+    // and BAR3 need sizing writes, with I/O decoding disabled.
     snapshot->memory_probes = 0;
     snapshot->probe_decode = 1;
     return TRUE;
