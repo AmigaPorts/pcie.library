@@ -203,8 +203,21 @@ static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const
                 return FALSE;
             }
 
-            // A matching SATAGC value does not guarantee that the BARs
-            // or bus master setting stayed put during the layout read.
+            // Matching selectors and BARs are not enough to restore I/O
+            // decoding if the function changed during the SATAGC read.
+            ULONG class_revision;
+
+            if (!readConfig(config, slot, 0, 4, &identity) ||
+                !readConfig(config, slot, 8, 4, &class_revision) ||
+                !readConfig(config, slot, 14, 1, &header)) {
+                continue;
+            }
+
+            if (identity != function->identity || class_revision != function->class_revision ||
+                header != function->header) {
+                return FALSE;
+            }
+
             if (!snapshotBars(config, slot, header, &current) || !readConfig(config, slot, 4, 2, &observed)) {
                 continue;
             }

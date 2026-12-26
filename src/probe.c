@@ -161,10 +161,11 @@ static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapsho
         return TRUE;
     }
 
-    // SATAGC describes the layout, not the current assignments. Check
-    // those again after reading it, ending with the target and command.
+    // Recheck the programming interface and assignments after SATAGC.
+    // sameTarget finishes with the identity, header, target and command.
     return sameSataLayout(function->config, function->device, snapshot->sata_layout) &&
-        sameOtherBars(function, snapshot, offset, wide) && sameTarget(function, offset, low, high, wide);
+        sameProbeClass(function) && sameOtherBars(function, snapshot, offset, wide) &&
+        sameTarget(function, offset, low, high, wide);
 }
 
 static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,

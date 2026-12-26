@@ -11,7 +11,8 @@ static ULONG change_on_map;
 static BOOL conflict, firmware;
 static unsigned change_after;
 static unsigned command_change_after;
-static unsigned move_after, move_bar;
+static unsigned move_after, move_register;
+static ULONG move_mask;
 
 enum RestoreFault {
     NO_FAULT,
@@ -44,9 +45,9 @@ BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsi
         command_change_after = 0;
     }
 
-    // The selector can still match after a firmware reassignment.
+    // The selector can still match after a function or assignment change.
     if (offset == 0x9c && move_after && writes == move_after && (writes != 5 || mapped)) {
-        registers[4 + move_bar] ^= 0x1000;
+        registers[move_register] ^= move_mask;
         move_after = 0;
     }
 
@@ -515,7 +516,7 @@ static BOOL checkPchSata(ULONG control, unsigned change)
         device.resources.bars[5].size == abar_sizes[abar];
 }
 
-static BOOL checkMovedSataBar(unsigned step, unsigned index)
+static BOOL checkSataChange(unsigned step, unsigned index, ULONG mask)
 {
     struct PciConfig config = {0};
     struct PciDevice device = {
@@ -530,15 +531,16 @@ static BOOL checkMovedSataBar(unsigned step, unsigned index)
         return FALSE;
     }
 
-    ULONG moved = registers[4 + index] ^ 0x1000;
-    move_bar = index;
+    ULONG expected = registers[index] ^ mask;
+    move_register = index;
+    move_mask = mask;
     move_after = step;
 
     // At the last publication check I/O has already been restored.
-    // Never change decoding or replace the new assignment after a move.
+    // Never write another mask or restore decoding on a changed function.
     return !prepareAssignedDevice(&config, &catalog, &catalog, &device.board) &&
         !device.resources_prepared && !move_after && writes == step &&
-        registers[1] == (step == 6 ? 7u : 6u) && registers[4 + index] == moved;
+        registers[1] == (step == 6 ? 7u : 6u) && registers[index] == expected;
 }
 
 static BOOL checkDisabledSataPorts(unsigned unassigned)
@@ -650,9 +652,15 @@ int main(void)
 
     for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
         for (unsigned index = 0; index < 6; ++index) {
-            if (!checkMovedSataBar(steps[i], index)) {
+            if (!checkSataChange(steps[i], 4 + index, 0x1000)) {
                 return 130 + steps[i];
             }
+        }
+
+        // Device ID, programming interface and header type.
+        if (!checkSataChange(steps[i], 0, 0x10000) || !checkSataChange(steps[i], 2, 0x100) ||
+            !checkSataChange(steps[i], 3, 0x800000)) {
+            return 140 + steps[i];
         }
     }
 
