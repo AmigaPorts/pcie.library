@@ -100,29 +100,47 @@ static BOOL directDma(APTR DeviceTreeBase, APTR acpi)
     APTR tables = dtFindCompatible(DeviceTreeBase, acpi, NULL, "acpi,tables");
     ULONG count;
 
-    if (!tables || !integer(DeviceTreeBase, tables, "acpi,table-count", 4, &count) || !count) {
+    // The PC exports one table set directly under the namespace. Never
+    // let sibling order decide which set describes DMA remapping.
+    if (!tables || DT_GetParent(tables) != acpi ||
+        dtFindCompatible(DeviceTreeBase, acpi, tables, "acpi,tables") ||
+        !integer(DeviceTreeBase, tables, "acpi,table-count", 4, &count) || !count) {
         return FALSE;
     }
 
     APTR key = NULL;
-    ULONG found = 0;
+    ULONG found = 0, seen = 0;
 
-    while ((key = dtFindCompatible(DeviceTreeBase, tables, key, "acpi,table"))) {
+    // Include records outside the selected set in the walk so a
+    // misplaced table cannot look like an absent one.
+    while ((key = dtFindCompatible(DeviceTreeBase, acpi, key, "acpi,table"))) {
         ULONG index;
 
-        if (found == count || !integer(DeviceTreeBase, key, "acpi,index", 4, &index) || index >= count ||
+        if (DT_GetParent(key) != tables || found == count ||
+            !integer(DeviceTreeBase, key, "acpi,index", 4, &index) || index >= count ||
             DT_FindProperty(key, (CONST_STRPTR)"acpi,table-error")) {
             return FALSE;
         }
 
-        // Index order is not part of the DT sibling traversal contract.
-        APTR previous = NULL;
+        // Sibling order is unspecified. Remember the first 32 indices
+        // without allocating memory or imposing a limit on table count.
+        if (index < 32) {
+            ULONG bit = 1UL << index;
 
-        while ((previous = dtFindCompatible(DeviceTreeBase, tables, previous, "acpi,table")) != key) {
-            ULONG other;
-
-            if (!previous || !integer(DeviceTreeBase, previous, "acpi,index", 4, &other) || other == index) {
+            if (seen & bit) {
                 return FALSE;
+            }
+
+            seen |= bit;
+        } else {
+            APTR previous = NULL;
+
+            while ((previous = dtFindCompatible(DeviceTreeBase, tables, previous, "acpi,table")) != key) {
+                ULONG other;
+
+                if (!previous || !integer(DeviceTreeBase, previous, "acpi,index", 4, &other) || other == index) {
+                    return FALSE;
+                }
             }
         }
 
