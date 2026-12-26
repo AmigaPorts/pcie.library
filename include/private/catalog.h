@@ -17,6 +17,7 @@ struct PciDeviceInfo {
     UBYTE interrupt_line, interrupt_pin;
     UWORD subsystem_vendor, subsystem_device;
     BOOL has_subsystem;
+    struct PciForwarding forwarding;
 };
 
 struct PciDevice {
@@ -25,6 +26,8 @@ struct PciDevice {
     struct PciDevice* previous;
     const struct PciConfig* config;
     struct PciDeviceInfo info;
+    // During discovery a nonzero count with resources_prepared clear
+    // records only preflight assignments. Unknown lengths remain zero.
     struct PciResources resources;
     struct PciMappings mappings;
     BOOL resources_prepared;
@@ -66,6 +69,9 @@ BOOL appendCatalog(struct ExecBase* exec_base, const struct PciConfig* config, s
 // Refuse atomically while any board has an owner, an interrupt allocation,
 // a provider or a server. Complete teardown before releasing host windows.
 BOOL freeCatalog(struct ExecBase* exec_base, struct PciCatalog* catalog);
+
+// Compare live configuration with a previously enumerated endpoint or bridge.
+BOOL checkCatalogFunction(const struct PciDevice* device);
 
 // Read layout-dependent metadata for a discovered function without writes.
 // Interrupt line is only the configuration byte, never a resolved controller IRQ.
@@ -111,18 +117,46 @@ BOOL setCatalogMaster(struct PciCatalog* catalog, struct pci_dev* board);
 // write/readback cannot promise to undo a hardware effect. No controller access.
 BOOL checkCatalogIntxMask(struct PciCatalog* catalog, struct pci_dev* board, BOOL mask);
 
+// Use complete Open Firmware reg and assigned-addresses pairs from a
+// direct child of the host. A malformed assignment fails without probing.
+BOOL readAssignedBars(APTR tree_base, APTR bridge, const struct PciFunction* function,
+    const struct PciBarSnapshot* snapshot, struct PciResources* resources, BOOL* supplied);
+
+// Compare PCI bus addresses with previously checked functions on this host.
+BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciDevice* device,
+    const struct PciResources* resources);
+
+// Verify the path from the host to each assigned memory or I/O BAR
+// and enabled ROM. Check pending bases first, then the sized ranges.
+BOOL checkPciBarRoutes(const struct PciCatalog* catalog, const struct PciConfig* config);
+
+// Recheck the live function and all assignments after address translation.
+// Never fall back to probing a stale firmware description.
+BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* device,
+    const struct PciBarSnapshot* saved, const struct PciResources* resources);
+
+// After identity and routing checks, prepare supplied assignments in the
+// unpublished catalog. Discard the pending catalog on any host's failure.
+BOOL prepareFirmwareBars(APTR tree_base, APTR bridge, const struct PciConfig* config,
+    const struct PciCatalog* catalog);
+
+// Complete read-only assignments in the pending catalog. For functions
+// needing sizing writes, retain the observed assignments with
+// resources_prepared clear. Repeat the checks at the actual probe.
+BOOL prepareReadOnlyDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog, struct pci_dev* board);
+
 // Prepare firmware-assigned BARs for a library-owned function through
 // the host's existing device-tree ranges. The caller excludes configuration and
 // resource users (including bridge descendants). Preserve bus mastering; BAR
 // sizing concerns incoming address decoding and does not stop outgoing DMA.
-// Temporarily disable I/O/memory decode, probe/restore BARs, translate the complete
-// set, and restore/verify command before committing resource metadata. No address
+// Without a supplied assignment, disable I/O/memory decode, probe/restore BARs,
+// translate the complete set and verify command restoration before commit. No address
 // allocation, interrupt changes, MMU services or public command-shadow updates.
 // Type-0 host/ISA bridges with empty BAR/ROM slots need no endpoint sizing;
 // leave their system-decode command untouched and retain empty resource metadata.
-// Failure preserves the catalog. A probe failure leaves decoding disabled because
-// BAR restoration may be uncertain. A later mapping failure restores the original
-// command; a failed configuration transport cannot guarantee hardware restoration.
+// Failure preserves the catalog. After failed sizing restore decode only if
+// the same function still has all its original BARs and disabled command.
+// A failed configuration transport cannot guarantee hardware restoration.
 BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog, struct pci_dev* board);
 
 // Classic obtain/release uses the current Exec task. A claim requires an empty
@@ -135,3 +169,11 @@ void releaseCatalogCard(struct ExecBase* exec_base, struct PciCatalog* catalog, 
 
 BOOL readPciParents(const struct PciCatalog* catalog, const struct PciConfig* config,
     UWORD parents[256], UBYTE ends[256]);
+
+struct PciBridgeWindow {
+    uint64_t first, last;
+};
+
+// Type 1 memory and prefetchable memory windows, in that order.
+BOOL decodeBridgeMemory(ULONG mem, ULONG pref, ULONG base_high, ULONG limit_high, struct PciBridgeWindow windows[2]);
+BOOL readBridgeMemory(const struct PciConfig* config, ULONG slot, struct PciBridgeWindow windows[2]);

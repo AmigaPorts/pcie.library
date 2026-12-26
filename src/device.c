@@ -2,6 +2,21 @@
 #include "catalog.h"
 #include "capability.h"
 
+// Use the same identity, header and command checks before a probe,
+// while checking a bridge's children and when revalidating placements.
+BOOL checkCatalogFunction(const struct PciDevice* device)
+{
+    const struct PciFunction* function = &device->info.function;
+    const struct PciConfig* config = device->config;
+    ULONG slot = function->device;
+    ULONG identity, header, command;
+
+    return readConfig(config, slot, 0, 4, &identity) && (identity & 65535) != 65535 && (identity & 65535) != 1 &&
+        identity == ((ULONG)function->device_id << 16 | function->vendor_id) &&
+        readConfig(config, slot, 14, 1, &header) && (header & 0x7f) <= 1 && header == function->header_type &&
+        readConfig(config, slot, 4, 2, &command) && command != 0xffff && command == device->info.command;
+}
+
 BOOL readDeviceInfo(const struct PciConfig* config, const struct PciFunction* function, struct PciDeviceInfo* info)
 {
     if (!function || !info) {
@@ -35,7 +50,8 @@ BOOL readDeviceInfo(const struct PciConfig* config, const struct PciFunction* fu
     } else if (type == 2) {
         subsystem = 0x40;
     } else if (type == 1) {
-        if (!readCapability(config, function->device, 0x0d, &subsystem)) {
+        if (!readBridgeForwarding(config, function->device, &result.forwarding) ||
+            !readCapability(config, function->device, 0x0d, &subsystem)) {
             return FALSE;
         }
 

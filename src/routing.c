@@ -2,6 +2,41 @@
 #include "interrupt.h"
 #include "catalog.h"
 
+BOOL readBridgeMemory(const struct PciConfig* config, ULONG slot, struct PciBridgeWindow windows[2])
+{
+    ULONG mem, pref, base_high = 0, limit_high = 0;
+
+    if (!readConfig(config, slot, 0x20, 4, &mem) ||
+        !readConfig(config, slot, 0x24, 4, &pref)) {
+        return FALSE;
+    }
+
+    if ((pref & 1) && (!readConfig(config, slot, 0x28, 4, &base_high) ||
+        !readConfig(config, slot, 0x2c, 4, &limit_high))) {
+        return FALSE;
+    }
+
+    return decodeBridgeMemory(mem, pref, base_high, limit_high, windows);
+}
+
+BOOL decodeBridgeMemory(ULONG mem, ULONG pref, ULONG base_high, ULONG limit_high, struct PciBridgeWindow windows[2])
+{
+    if ((mem & 0x000f000f) || (pref & 15) != ((pref >> 16) & 15) || (pref & 15) > 1) {
+        return FALSE;
+    }
+
+    if (!(pref & 1)) {
+        base_high = limit_high = 0;
+    }
+
+    windows[0].first = (uint64_t)(mem & 0xfff0) << 16;
+    windows[0].last = (mem & 0xfff00000) | 0xfffff;
+    windows[1].first = ((uint64_t)base_high << 32) | ((uint64_t)(pref & 0xfff0) << 16);
+    windows[1].last = ((uint64_t)limit_high << 32) | (pref & 0xfff00000) | 0xfffff;
+
+    return TRUE;
+}
+
 // Build a temporary parent map from this library's catalog and ECAM reads.
 // There are exactly 256 possible bus numbers. No device pointers, emulator
 // services, allocations or configuration writes are needed for the walk.
@@ -22,7 +57,8 @@ BOOL readPciParents(const struct PciCatalog* catalog, const struct PciConfig* co
 
         ULONG numbers, device = bridge->info.function.device;
 
-        if (!readConfig(config, device, 24, 4, &numbers)) {
+        if (!readConfig(config, device, 24, 4, &numbers) ||
+            (header == 1 && bridge->resources_prepared && numbers != bridge->info.forwarding.registers[0])) {
             return FALSE;
         }
 

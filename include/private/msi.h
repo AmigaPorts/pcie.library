@@ -34,6 +34,15 @@ struct PciMsixTables {
 BOOL readMsiCapability(const struct PciConfig* config, ULONG device, struct PciMsi* result);
 BOOL readMsixCapability(const struct PciConfig* config, ULONG device, struct PciMsix* result);
 
+// Extend a scratch copy of unsized BARs for conflict checks only. These
+// lower bounds cannot be used for mapping, allocation or publication.
+// Discard the scratch copy on failure.
+BOOL boundMsixBars(const struct PciMsix* capability, struct PciResources* bounds);
+
+// Check both arrays against complete BAR sizes, including resources that
+// have no CPU mapping yet. Never enlarge a reported size.
+BOOL checkMsixBars(const struct PciMsix* capability, const struct PciResources* resources);
+
 // Resolve the complete MSI-X table and pending-bit array using already prepared
 // resources/mappings from this function. Reject I/O/absent/upper-half BARs,
 // out-of-bounds or overlapping arrays, and 68k address overflow. No BAR probing,

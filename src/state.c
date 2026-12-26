@@ -3,6 +3,7 @@
 #include "allocation.h"
 #include "interrupt.h"
 #include "interrupt_client.h"
+#include "msi.h"
 #include "tree_client.h"
 
 #ifdef __amigaos4__
@@ -59,6 +60,152 @@ static struct PciHost* deviceHost(struct PciHosts* hosts, const struct PciDevice
     return NULL;
 }
 
+// A zero slot may implement a 32-bit memory BAR. Only inactive endpoints
+// can receive new placements. For the others, check whether address zero
+// is mappable before disturbing the device to measure such a BAR.
+static BOOL planZeroBars(struct PciState* state, struct PciDevice* device, const struct PciResources* bounds)
+{
+    if (bounds->count != 6 || !(device->info.command & 7)) {
+        return TRUE;
+    }
+
+    unsigned skip = 0;
+
+    for (unsigned i = 0; i < bounds->count; ++i) {
+        const struct PciBar* bar = &bounds->bars[i];
+
+        if ((bar->config & 7) == 4) {
+            ++i;
+        } else if (!bar->config && !bar->size) {
+            skip |= 1U << i;
+        }
+    }
+
+    if (skip) {
+        struct PciHost* host = deviceHost(&state->hosts, device);
+        if (!host) {
+            return FALSE;
+        }
+
+        ULONG logical;
+        enum PciAddressResult result = lookupPciAddress(state->tree_base, host->key, PCI_MEMORY32, 0, 1, &logical);
+
+        if (result == PCI_ADDRESS_INVALID) {
+            return FALSE;
+        }
+
+        if (result == PCI_ADDRESS_OUTSIDE_WINDOW) {
+            device->resources.skip_zero = skip;
+        }
+    }
+
+    return TRUE;
+}
+
+// Check capability requirements even when the device's decode is off.
+// Every assigned base must already be in the catalog.
+static BOOL checkBarRequirements(struct PciState* state, struct PciDevice* device)
+{
+    struct PciMsix capability;
+    ULONG slot = device->info.function.device;
+    BOOL ahci = device->info.function.class_code == 0x010601;
+    BOOL xhci = device->info.function.class_code == 0x0c0330;
+
+    if (!readMsixCapability(device->config, slot, &capability)) {
+        return FALSE;
+    }
+
+    // Firmware and completed probes supply actual lengths. Never extend
+    // either one to accommodate a capability outside the reported resource.
+    if (device->resources_prepared) {
+        return (!capability.offset || checkMsixBars(&capability, &device->resources)) &&
+            (!xhci || checkXhciBar(&device->resources, TRUE)) &&
+            (!ahci || checkSataBar(device->config, slot, &device->resources, TRUE));
+    }
+
+    if (!capability.offset && !ahci && !xhci) {
+        return planZeroBars(state, device, &device->resources);
+    }
+
+    struct PciResources bounds = device->resources;
+
+    return (!capability.offset || boundMsixBars(&capability, &bounds)) &&
+        (!xhci || checkXhciBar(&bounds, FALSE)) &&
+        (!ahci || checkSataBar(device->config, slot, &bounds, FALSE)) &&
+        checkCatalogAssignments(&state->hosts.catalog, device, &bounds) &&
+        planZeroBars(state, device, &bounds);
+}
+
+static BOOL checkHostRoutes(const struct PciHosts* hosts)
+{
+    for (const struct PciHost* host = hosts->first; host; host = host->next) {
+        if (!checkPciBarRoutes(&hosts->catalog, &host->config)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+// A device on the last host may have changed state while we checked
+// the intervening functions. Sample all pending probes before allowing
+// the first write. Each actual probe also rediscovers the capabilities.
+static BOOL pendingProbesIdle(const struct PciCatalog* catalog)
+{
+    for (const struct PciDevice* device = catalog->first; device; device = device->next) {
+        const struct PciResources* saved = &device->resources;
+
+        if (device->resources_prepared || (!saved->device_status && !saved->power_control)) {
+            continue;
+        }
+
+        const struct PciProbe probe = {
+            .config = device->config,
+            .device = device->info.function.device,
+            .device_status = saved->device_status,
+            .power_control = saved->power_control,
+            .power_state = saved->power_state
+        };
+
+        if (!probeRequestsIdle(&probe)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static BOOL probePendingDevices(struct PciState* state, BOOL candidates)
+{
+    struct PciCatalog* catalog = &state->hosts.catalog;
+    BOOL first = TRUE;
+
+    for (struct PciDevice* device = catalog->first; device; device = device->next) {
+        if (device->resources_prepared || canAssignPciBars(device) != candidates) {
+            continue;
+        }
+
+        // Check all reservations before each nonempty pass. A controller
+        // can move or start a request while we size inactive endpoints.
+        if (first) {
+            if (!pendingProbesIdle(catalog) || !checkPciReservations(catalog)) {
+                return FALSE;
+            }
+
+            first = FALSE;
+        }
+
+        struct PciHost* host = deviceHost(&state->hosts, device);
+
+        if (!prepareAssignedDevice(state->tree_base, host->key, catalog, &device->board) ||
+            !checkBarRequirements(state, device)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 static BOOL prepareCatalog(struct PciState* state)
 {
     for (struct PciHost* host = state->hosts.first; host; host = host->next) {
@@ -71,31 +218,66 @@ static BOOL prepareCatalog(struct PciState* state)
     // or missing firmware description cannot trigger earlier BAR probes.
     for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
         struct PciHost* host = deviceHost(&state->hosts, device);
-        ULONG command, identity, header;
-        ULONG slot = device->info.function.device;
 
-        if (!host || device->board.owner ||
-            !readConfig(device->config, slot, 0, 4, &identity) ||
-            identity != ((ULONG)device->info.function.device_id << 16 | device->info.function.vendor_id) ||
-            !readConfig(device->config, slot, 14, 1, &header) || (header & 0x7f) > 1 ||
-            (header & 0x7f) != (device->info.function.header_type & 0x7f) ||
-            !readConfig(device->config, slot, 4, 2, &command) ||
+        if (!host || device->board.owner || !checkCatalogFunction(device) ||
             !prepareDeviceInterrupt(state->tree_base, state->root, host->key, state->interrupt_base,
                 &state->hosts.catalog, &device->board)) {
             return FALSE;
         }
     }
 
-    for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
-        struct PciHost* host = deviceHost(&state->hosts, device);
-
-        if (!prepareAssignedDevice(state->tree_base, host->key, &state->hosts.catalog, &device->board)) {
+    // Validate all hosts before any fallback sizing writes. An assignment
+    // on a later bus can invalidate the entire pending catalog.
+    for (struct PciHost* host = state->hosts.first; host; host = host->next) {
+        if (!prepareFirmwareBars(state->tree_base, host->key, &host->config, &state->hosts.catalog)) {
             return FALSE;
         }
+    }
 
+    // A later function without firmware assignments may already report
+    // outstanding requests. Check every host before the first sizing write.
+    BOOL needs_probe = FALSE;
+
+    for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
+        if (!device->resources_prepared) {
+            struct PciHost* host = deviceHost(&state->hosts, device);
+
+            if (!prepareReadOnlyDevice(state->tree_base, host->key, &state->hosts.catalog, &device->board)) {
+                return FALSE;
+            }
+
+            if (!device->resources_prepared) {
+                needs_probe = TRUE;
+            }
+        }
+    }
+
+    if (!checkHostRoutes(&state->hosts)) {
+        return FALSE;
+    }
+
+    for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
+        if (!checkBarRequirements(state, device)) {
+            return FALSE;
+        }
+    }
+
+    // Measure inactive endpoints first. Once their mappings are known,
+    // an active device only needs its disabled ROM sized if a memory BAR
+    // on the same host still needs placement. Keep the catalog in order.
+    if (needs_probe && (!probePendingDevices(state, TRUE) || !probePendingDevices(state, FALSE))) {
+        return FALSE;
+    }
+
+    for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
         // The ABI's reserved pointer is opaque; public operations still check
         // catalog membership and never trust a writable caller-owned shadow.
         device->board.reserved = device;
+    }
+
+    // A base can fit while the full range crosses a forwarding limit.
+    if (needs_probe && !checkHostRoutes(&state->hosts)) {
+        return FALSE;
     }
 
     return assignUnmappedBars(state->exec_base, state->tree_base, &state->hosts);

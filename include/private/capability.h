@@ -16,3 +16,20 @@ ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capa
 // output, allowing a catalog scan to abort rather than hide a failed read.
 BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* offset);
 BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* offset);
+
+// For BAR requirements and probe status checks, require a unique match and return
+// the bytes up to the nearest higher header or the end of conventional
+// configuration space. Both outputs are zero when the capability is absent.
+BOOL readBarCapability(const struct PciConfig* config, ULONG device, UBYTE capability,
+    ULONG* offset, ULONG* available);
+
+// Current Resizable BAR sizes as powers of two in bytes, indexed by the
+// lower BAR slot. Zero means no entry. Discard all results on failure.
+BOOL readBarSizes(const struct PciConfig* config, ULONG device, UBYTE shifts[6]);
+
+struct PciResources;
+
+// Controller register ranges. Pass a scratch copy for pending resources
+// to receive lower bounds. Complete assignments are read-only.
+BOOL checkXhciBar(struct PciResources* resources, BOOL complete);
+BOOL checkSataBar(const struct PciConfig* config, ULONG device, struct PciResources* resources, BOOL complete);

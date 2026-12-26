@@ -61,6 +61,10 @@ BOOL translateResources(APTR tree_base, APTR bridge, const struct PciResources* 
     const struct PciBar* rom = &resources->rom;
     struct PciBar decoded;
 
+    if (resources->disabled_rom && ((resources->disabled_rom & 0x7ff) || !sameBar(rom, &empty))) {
+        return FALSE;
+    }
+
     if (!decodeRomBar(rom->config, rom->mask, &decoded) || !sameBar(rom, &decoded)) {
         return FALSE;
     }

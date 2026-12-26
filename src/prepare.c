@@ -1,11 +1,256 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include "catalog.h"
+#include "allocation.h"
 
-BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog, struct pci_dev* board)
+static BOOL sameAssignments(const struct PciBarSnapshot* saved, const struct PciBarSnapshot* current)
+{
+    if (saved->count != current->count || saved->rom != current->rom) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < saved->count; ++i) {
+        if (saved->bars[i] != current->bars[i] || saved->shifts[i] != current->shifts[i]) {
+            return FALSE;
+        }
+    }
+
+    return saved->count != 2 || sameForwarding(&saved->forwarding, &current->forwarding);
+}
+
+static BOOL sameConfiguration(const struct PciProbe* function, const struct PciBarSnapshot* saved)
+{
+    const struct PciConfig* config = function->config;
+    ULONG slot = function->device;
+    struct PciBarSnapshot current;
+    ULONG identity, header, command;
+
+    return readConfig(config, slot, 0, 4, &identity) && identity == function->identity &&
+        readConfig(config, slot, 14, 1, &header) && header == function->header &&
+        snapshotBars(config, slot, header, &current) && sameAssignments(saved, &current) &&
+        readConfig(config, slot, 4, 2, &command) && command == function->command && command != 0xffff;
+}
+
+BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* device,
+    const struct PciBarSnapshot* saved, const struct PciResources* resources)
+{
+    struct PciDevice pending = *device;
+
+    if (saved->count == 2 && !sameForwarding(&device->info.forwarding, &saved->forwarding)) {
+        return FALSE;
+    }
+
+    // Both firmware properties can agree on a stale size. Reject that
+    // assignment before translating it, even if its base is unchanged.
+    unsigned resizable = 0;
+    for (unsigned i = 0; i < saved->count; ++i) {
+        if (saved->shifts[i]) {
+            if (resources->bars[i].size != (UINT64_C(1) << saved->shifts[i])) {
+                return FALSE;
+            }
+
+            resizable |= 1U << i;
+        }
+    }
+
+    if (!prepareDeviceResources(tree_base, bridge, &pending, resources)) {
+        return FALSE;
+    }
+
+    // Firmware can move a BAR while its CPU address is being resolved.
+    // Retain the original record unless the entire function still matches.
+    const struct PciFunction* info = &device->info.function;
+    const struct PciProbe function = {
+        device->config, info->device, (ULONG)info->device_id << 16 | info->vendor_id,
+        info->header_type, device->info.command, 0, 0, 0
+    };
+
+    if (!sameConfiguration(&function, saved)) {
+        return FALSE;
+    }
+
+    pending.resources.resizable = resizable;
+    *device = pending;
+    return TRUE;
+}
+
+static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const struct PciBarSnapshot* saved)
+{
+    const struct PciConfig* config = function->config;
+    ULONG slot = function->device;
+
+    // Retry a transport failure once. A retry can recover the hardware
+    // state, but the original failure still prevents publication.
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        struct PciBarSnapshot current;
+        ULONG identity, header, observed;
+
+        if (!readConfig(config, slot, 0, 4, &identity) || !readConfig(config, slot, 14, 1, &header)) {
+            continue;
+        }
+
+        if (identity != function->identity || header != function->header) {
+            return FALSE;
+        }
+
+        if (!snapshotBars(config, slot, header, &current) || !readConfig(config, slot, 4, 2, &observed)) {
+            continue;
+        }
+
+        // A BAR checked earlier can change while a later BAR is sized or
+        // mapped. Never re-enable decoding over a different assignment.
+        if (observed != function->command || !sameAssignments(saved, &current)) {
+            return FALSE;
+        }
+
+        if (command == function->command) {
+            return attempt == 0;
+        }
+
+        BOOL written = writeConfig(config, slot, 4, 2, command);
+
+        if (readConfig(config, slot, 4, 2, &observed) && observed == command) {
+            return written && attempt == 0;
+        }
+    }
+
+    return FALSE;
+}
+
+static BOOL validBridgeBuses(const struct PciConfig* config, ULONG slot, ULONG numbers)
+{
+    unsigned primary = numbers & 255;
+    unsigned secondary = (numbers >> 8) & 255;
+    unsigned subordinate = (numbers >> 16) & 255;
+
+    return (!secondary && !subordinate) || (primary == (slot >> 8) && primary < secondary &&
+        secondary <= subordinate && subordinate <= config->last_bus);
+}
+
+// A later pass must not adopt a new power state or silently lose a
+// status check while preparing this function or its upstream bridge.
+static BOOL prepareCatalogProbe(const struct PciDevice* device, struct PciProbe* probe)
+{
+    const struct PciResources* saved = &device->resources;
+
+    if (!prepareProbe(probe)) {
+        return FALSE;
+    }
+
+    return device->resources_prepared || !saved->count ||
+        (probe->device_status == saved->device_status && probe->power_control == saved->power_control &&
+            (!probe->power_control || probe->power_state == saved->power_state));
+}
+
+// Disabling bridge decode also affects forwarding. Check the entire live
+// bus interval, including functions whose own BARs need no sizing.
+static BOOL checkBridgeRequests(const struct PciCatalog* catalog, const struct PciProbe* bridge, ULONG numbers)
+{
+    const struct PciConfig* config = bridge->config;
+    ULONG current;
+    unsigned secondary = (numbers >> 8) & 255;
+    unsigned subordinate = (numbers >> 16) & 255;
+
+    if (secondary || subordinate) {
+        for (const struct PciDevice* child = catalog->first; child; child = child->next) {
+            ULONG slot = child->info.function.device;
+            unsigned bus = slot >> 8;
+
+            if (child->config != config || bus < secondary || bus > subordinate) {
+                continue;
+            }
+
+            struct PciProbe probe = {.config = config, .device = slot};
+
+            if (!checkCatalogFunction(child) || !prepareCatalogProbe(child, &probe) || !checkCatalogFunction(child)) {
+                return FALSE;
+            }
+        }
+    }
+
+    return readConfig(config, bridge->device, 0x18, 4, &current) && current == numbers;
+}
+
+// Retain the register values for revalidation, including the upper dword
+// and disabled ROM. Only a live Resizable BAR supplies a length here.
+static BOOL checkAssignedBases(const struct PciCatalog* catalog, const struct PciDevice* device,
+    const struct PciBarSnapshot* snapshot, struct PciResources* bounds)
+{
+    *bounds = (struct PciResources){.count = snapshot->count};
+
+    for (unsigned i = 0; i < snapshot->count; ++i) {
+        struct PciBar* bar = &bounds->bars[i];
+        ULONG low = snapshot->bars[i];
+        unsigned shift = snapshot->shifts[i];
+
+        bar->config = low;
+        bar->address = low & (low & 1 ? ~3U : ~15U);
+
+        if (shift) {
+            // Classic has no runtime helper for variable 64-bit left shifts.
+            bar->size = shift < 32 ? 1U << shift : (uint64_t)(1U << (shift - 32)) << 32;
+            bounds->resizable |= 1U << i;
+        }
+
+        if ((low & 7) == 4) {
+            ++i;
+            uint64_t high = (uint64_t)snapshot->bars[i] << 32;
+
+            bar->config |= high;
+            bar->address |= high;
+        }
+    }
+
+    bounds->rom.config = snapshot->rom;
+    bounds->rom.address = snapshot->rom & ~0x7ffU;
+
+    // Earlier functions may have been sized since our read-only pass.
+    // Do not probe a changed assignment even if it is still disjoint.
+    const struct PciResources* saved = &device->resources;
+    if (!device->resources_prepared && saved->count) {
+        if (saved->count != bounds->count || saved->rom.config != bounds->rom.config) {
+            return FALSE;
+        }
+
+        for (unsigned i = 0; i < saved->count; ++i) {
+            if (saved->bars[i].config != bounds->bars[i].config || saved->bars[i].size != bounds->bars[i].size) {
+                return FALSE;
+            }
+        }
+    }
+
+    return checkCatalogAssignments(catalog, device, bounds);
+}
+
+// A disabled expansion ROM has no mapping. Its size can still affect
+// placement of another endpoint on this host. An unsized candidate
+// might have an unassigned memory BAR even when all its slots read zero.
+static BOOL mayPlaceBars(const struct PciCatalog* catalog, const struct PciConfig* config)
+{
+    for (const struct PciDevice* device = catalog->first; device; device = device->next) {
+        if (device->config != config || !canAssignPciBars(device)) {
+            continue;
+        }
+
+        if (!device->resources_prepared) {
+            return TRUE;
+        }
+
+        for (unsigned i = 0; i < device->resources.count; ++i) {
+            if (needsPciAddress(device, i)) {
+                return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
+}
+
+static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog,
+    struct pci_dev* board, BOOL allow_probe)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
 
-    if (!tree_base || !bridge || !device || device->interrupt_set || device->interrupt_allocation ||
+    if (!tree_base || !bridge || !device || (!allow_probe && device->resources_prepared) ||
+        device->interrupt_set || device->interrupt_allocation ||
         device->interrupt_type || device->interrupt_server || device->interrupt_provider ||
         device->interrupt_library) {
         return FALSE;
@@ -13,14 +258,57 @@ BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catal
 
     const struct PciConfig* config = device->config;
     ULONG slot = device->info.function.device;
-    ULONG identity, header, command;
-
-    if (!readConfig(config, slot, 0, 4, &identity) ||
-        identity != ((ULONG)device->info.function.device_id << 16 | device->info.function.vendor_id) ||
-        !readConfig(config, slot, 14, 1, &header) || (header & 0x7f) > 1 ||
-        (header & 0x7f) != (device->info.function.header_type & 0x7f) ||
-        !readConfig(config, slot, 4, 2, &command)) {
+    if (!checkCatalogFunction(device)) {
         return FALSE;
+    }
+
+    ULONG identity = (ULONG)device->info.function.device_id << 16 | device->info.function.vendor_id;
+    ULONG header = device->info.function.header_type;
+    ULONG command = device->info.command;
+    struct PciBarSnapshot snapshot;
+
+    if (!snapshotBars(config, slot, header, &snapshot) ||
+        (snapshot.count == 2 && !sameForwarding(&device->info.forwarding, &snapshot.forwarding))) {
+        return FALSE;
+    }
+
+    struct PciResources resources;
+    BOOL supplied;
+
+    if (!readAssignedBars(tree_base, bridge, &device->info.function, &snapshot, &resources, &supplied)) {
+        return FALSE;
+    }
+
+    if (supplied) {
+        return checkCatalogAssignments(catalog, device, &resources) &&
+            prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
+    }
+
+    if (!checkAssignedBases(catalog, device, &snapshot, &resources)) {
+        return FALSE;
+    }
+
+    // The catalog checked address zero before probing any host. Apply
+    // its exclusions only after verifying every pending BAR again.
+    if (allow_probe && !device->resources_prepared && device->resources.count && (command & 7)) {
+        if (snapshot.count == 6) {
+            snapshot.memory_probes &= ~device->resources.skip_zero;
+        }
+
+        if (snapshot.rom && !(snapshot.rom & 0x7ff) && !mayPlaceBars(catalog, config)) {
+            snapshot.skip_rom = TRUE;
+        }
+
+        if (!snapshot.memory_probes && (!snapshot.rom || snapshot.skip_rom)) {
+            snapshot.probe_decode &= ~2U;
+        }
+    }
+
+    // No sizing writes means no need to interrupt decoding or forwarding.
+    // Revalidate the live sizes and assignments after address translation.
+    if (!snapshot.probe_decode) {
+        return probeSavedBars(NULL, &snapshot, &resources) &&
+            prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
     }
 
     // Host and ISA bridges describe system decoding, not endpoint BARs. Their
@@ -31,16 +319,10 @@ BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catal
     ULONG bridge_class = device->info.function.class_code >> 8;
 
     if ((bridge_class == 0x0600 || bridge_class == 0x0601) && !(header & 0x7f)) {
-        BOOL empty = TRUE;
+        BOOL empty = !snapshot.rom;
 
-        for (unsigned i = 0; i < 7; ++i) {
-            ULONG value;
-
-            if (!readConfig(config, slot, i == 6 ? 0x30 : 0x10 + 4 * i, 4, &value)) {
-                return FALSE;
-            }
-
-            if (value) {
+        for (unsigned i = 0; i < snapshot.count; ++i) {
+            if (snapshot.bars[i]) {
                 empty = FALSE;
             }
         }
@@ -48,11 +330,65 @@ BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catal
         if (empty) {
             const struct PciResources resources = {.count = 6};
 
-            return prepareDeviceResources(tree_base, bridge, device, &resources);
+            return prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
         }
     }
 
-    ULONG disabled = command & ~3UL, observed;
+    if (snapshot.count == 2) {
+        if (!validBridgeBuses(config, slot, snapshot.forwarding.registers[0])) {
+            return FALSE;
+        }
+
+        // A zero BAR can still implement 32-bit memory. If even its first
+        // byte lies outside the host windows, no size can make it mappable.
+        // Only endpoints receive new placements, so leave forwarding live.
+        if (bridge_class == 0x0604 && !snapshot.rom && !snapshot.bars[0] && !snapshot.bars[1] &&
+            !snapshot.shifts[0] && !snapshot.shifts[1]) {
+            ULONG logical;
+            enum PciAddressResult result = lookupPciAddress(tree_base, bridge, PCI_MEMORY32, 0, 1, &logical);
+
+            if (result == PCI_ADDRESS_INVALID) {
+                return FALSE;
+            }
+
+            if (result == PCI_ADDRESS_OUTSIDE_WINDOW) {
+                const struct PciResources empty = {.count = 2};
+
+                return prepareUnprobedResources(tree_base, bridge, device, &snapshot, &empty);
+            }
+        }
+    }
+
+    ULONG disabled = command & ~(ULONG)snapshot.probe_decode, observed;
+    const struct PciProbe original = {config, slot, identity, header, command, 0, 0, 0};
+    struct PciProbe function = original;
+    function.command = disabled;
+
+    if ((command & 3) && (header & 0x7f) == 1 &&
+        !checkBridgeRequests(catalog, &original, snapshot.forwarding.registers[0])) {
+        return FALSE;
+    }
+
+    if (!prepareCatalogProbe(device, &function)) {
+        return FALSE;
+    }
+
+    // Include functions that would go directly to a mask write with both
+    // decode bits already clear. The actual probe takes a fresh snapshot.
+    if (!allow_probe || (command & 3)) {
+        if (!sameConfiguration(&original, &snapshot) || !probeRequestsIdle(&function) ||
+            ((function.device_status || function.power_control) && !sameConfiguration(&original, &snapshot))) {
+            return FALSE;
+        }
+    }
+
+    if (!allow_probe) {
+        resources.device_status = function.device_status;
+        resources.power_control = function.power_control;
+        resources.power_state = function.power_state;
+        device->resources = resources;
+        return TRUE;
+    }
 
     // Word transactions preserve adjacent write-one-to-clear status. The caller
     // excludes BAR consumers. Bus mastering controls outgoing transactions, not
@@ -61,36 +397,43 @@ BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catal
         BOOL written = writeConfig(config, slot, 4, 2, disabled);
         BOOL read = readConfig(config, slot, 4, 2, &observed);
 
-        if (!written || !read || observed != disabled) {
-            // No BAR has been touched, so restoring the previous command is safe.
-            writeConfig(config, slot, 4, 2, command);
-
+        if (!written || !read || observed != disabled ||
+            (snapshot.count == 2 && !sameConfiguration(&function, &snapshot))) {
+            restoreCommand(&function, command, &snapshot);
             return FALSE;
         }
     }
 
-    struct PciResources resources;
+    if (!probeSavedBars(&function, &snapshot, &resources)) {
+        if (command != disabled) {
+            restoreCommand(&function, command, &snapshot);
+        }
 
-    if (!probeResources(config, slot, &resources)) {
-        // A failed probe can include an unverified BAR restore. Do not restore
-        // decode enables in that case; never expose a partly prepared record.
         return FALSE;
     }
 
     struct PciDevice pending = *device;
-    BOOL mapped = prepareDeviceResources(tree_base, bridge, &pending, &resources);
+    BOOL mapped = checkCatalogAssignments(catalog, device, &resources) &&
+        prepareDeviceResources(tree_base, bridge, &pending, &resources);
 
     // Even an unavailable mapping must leave a successfully restored device in
     // its original decode state. It does not authorize reassignment or publication.
-    if (command != disabled && !writeConfig(config, slot, 4, 2, command)) {
-        return FALSE;
-    }
-
-    if (!readConfig(config, slot, 4, 2, &observed) || observed != command || !mapped) {
+    if (!restoreCommand(&function, command, &snapshot) || !mapped || !sameProbePower(&function) ||
+        ((command != disabled || function.power_control) && !sameConfiguration(&original, &snapshot))) {
         return FALSE;
     }
 
     *device = pending;
 
     return TRUE;
+}
+
+BOOL prepareReadOnlyDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog, struct pci_dev* board)
+{
+    return prepareDevice(tree_base, bridge, catalog, board, FALSE);
+}
+
+BOOL prepareAssignedDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog, struct pci_dev* board)
+{
+    return prepareDevice(tree_base, bridge, catalog, board, TRUE);
 }

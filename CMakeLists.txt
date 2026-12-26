@@ -38,6 +38,7 @@ if(AMIGAOS4)
         src/window.c
         src/resource.c
         src/probe.c
+        src/firmware_bars.c
         src/prepare.c
         src/board.c
         src/mapping.c
@@ -128,6 +129,7 @@ add_executable(pcie.library
     src/routing.c
     src/enumeration.c
     src/probe.c
+    src/firmware_bars.c
     src/capability.c
     src/mapping.c
     src/attributes.c

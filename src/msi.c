@@ -63,15 +63,16 @@ BOOL readMsiCapability(const struct PciConfig* config, ULONG device, struct PciM
 BOOL readMsixCapability(const struct PciConfig* config, ULONG device, struct PciMsix* result)
 {
     struct PciMsix value = {0};
+    ULONG available;
 
-    if (!result || !readCapability(config, device, 0x11, &value.offset)) {
+    if (!result || !readBarCapability(config, device, 0x11, &value.offset, &available)) {
         return FALSE;
     }
 
     if (value.offset) {
         ULONG control, table, pending;
 
-        if (value.offset > 244 || !readConfig(config, device, value.offset + 2, 2, &control) ||
+        if (available < 12 || !readConfig(config, device, value.offset + 2, 2, &control) ||
             !readConfig(config, device, value.offset + 4, 4, &table) ||
             !readConfig(config, device, value.offset + 8, 4, &pending)) {
             return FALSE;
@@ -95,10 +96,9 @@ BOOL readMsixCapability(const struct PciConfig* config, ULONG device, struct Pci
     return TRUE;
 }
 
-static BOOL tableAddress(const struct PciResources* resources, const struct PciMappings* mappings,
-    unsigned index, ULONG offset, ULONG size, ULONG* result)
+static BOOL tableBar(const struct PciResources* resources, unsigned index)
 {
-    if (index >= resources->count || (offset & 7) || !mappings->bars[index]) {
+    if (index >= resources->count || (resources->bars[index].config & 1)) {
         return FALSE;
     }
 
@@ -111,9 +111,84 @@ static BOOL tableAddress(const struct PciResources* resources, const struct PciM
         }
     }
 
-    const struct PciBar* bar = &resources->bars[index];
+    return TRUE;
+}
 
-    if ((bar->config & 1) || offset > bar->size || size > bar->size - offset) {
+static BOOL msixLayout(const struct PciMsix* capability, const struct PciResources* resources,
+    BOOL complete, struct PciMsixTables* layout)
+{
+    if (!resources || !capability || (resources->count != 2 && resources->count != 6) ||
+        !capability->vectors || capability->vectors > 2048 ||
+        (capability->table_offset & 7) || (capability->pending_offset & 7) ||
+        !tableBar(resources, capability->table_bar) || !tableBar(resources, capability->pending_bar)) {
+        return FALSE;
+    }
+
+    layout->table_size = capability->vectors * 16;
+    layout->pending_size = ((capability->vectors + 63) / 64) * 8;
+
+    uint64_t table_end = (uint64_t)capability->table_offset + layout->table_size;
+    uint64_t pending_end = (uint64_t)capability->pending_offset + layout->pending_size;
+
+    // Compare offsets only within one BAR. Separate BARs can have the
+    // same offsets, even before either resource has a CPU mapping.
+    if (capability->table_bar == capability->pending_bar &&
+        table_end > capability->pending_offset && pending_end > capability->table_offset) {
+        return FALSE;
+    }
+
+    return !complete || (table_end <= resources->bars[capability->table_bar].size &&
+        pending_end <= resources->bars[capability->pending_bar].size);
+}
+
+static BOOL boundTable(struct PciResources* bounds, unsigned index, ULONG offset, ULONG bytes)
+{
+    struct PciBar* bar = &bounds->bars[index];
+    uint64_t end = (uint64_t)offset + bytes;
+
+    // Both arrays can select the same BAR. Extend only the lower bound,
+    // never a size already reported by a live Resizable BAR capability.
+    if (bounds->resizable & (1U << index)) {
+        return end <= bar->size;
+    }
+
+    uint64_t minimum = 16;
+    while (minimum < end) {
+        minimum += minimum;
+    }
+
+    if ((bar->address & (minimum - 1)) ||
+        ((bar->config & 6) == 2 && minimum > 0x100000) ||
+        ((bar->config & 6) == 0 && minimum > UINT64_C(0x100000000))) {
+        return FALSE;
+    }
+
+    if (bar->size < minimum) {
+        bar->size = minimum;
+    }
+
+    return TRUE;
+}
+
+BOOL boundMsixBars(const struct PciMsix* capability, struct PciResources* bounds)
+{
+    struct PciMsixTables layout;
+
+    return msixLayout(capability, bounds, FALSE, &layout) &&
+        boundTable(bounds, capability->table_bar, capability->table_offset, layout.table_size) &&
+        boundTable(bounds, capability->pending_bar, capability->pending_offset, layout.pending_size);
+}
+
+BOOL checkMsixBars(const struct PciMsix* capability, const struct PciResources* resources)
+{
+    struct PciMsixTables layout;
+
+    return msixLayout(capability, resources, TRUE, &layout);
+}
+
+static BOOL tableAddress(const struct PciMappings* mappings, unsigned index, ULONG offset, ULONG size, ULONG* result)
+{
+    if (!mappings->bars[index]) {
         return FALSE;
     }
 
@@ -131,21 +206,16 @@ static BOOL tableAddress(const struct PciResources* resources, const struct PciM
 BOOL resolveMsixTables(const struct PciResources* resources, const struct PciMappings* mappings,
     const struct PciMsix* capability, struct PciMsixTables* result)
 {
-    if (!resources || !mappings || !capability || !result ||
-        (resources->count != 2 && resources->count != 6) ||
-        capability->offset < 0x40 || capability->offset > 244 || (capability->offset & 3) ||
-        !capability->vectors || capability->vectors > 2048) {
+    struct PciMsixTables value;
+
+    if (!mappings || !result || !msixLayout(capability, resources, TRUE, &value) ||
+        capability->offset < 0x40 || capability->offset > 244 || (capability->offset & 3)) {
         return FALSE;
     }
 
-    struct PciMsixTables value;
-
-    value.table_size = capability->vectors * 16;
-    value.pending_size = ((capability->vectors + 63) / 64) * 8;
-
-    if (!tableAddress(resources, mappings, capability->table_bar, capability->table_offset,
+    if (!tableAddress(mappings, capability->table_bar, capability->table_offset,
             value.table_size, &value.table) ||
-        !tableAddress(resources, mappings, capability->pending_bar, capability->pending_offset,
+        !tableAddress(mappings, capability->pending_bar, capability->pending_offset,
             value.pending_size, &value.pending)) {
         return FALSE;
     }

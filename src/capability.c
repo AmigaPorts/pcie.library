@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "capability.h"
+#include "probe.h"
 
 static BOOL present(const struct PciConfig* config, ULONG device)
 {
@@ -8,9 +9,17 @@ static BOOL present(const struct PciConfig* config, ULONG device)
     return readConfig(config, device, 0, 4, &id) && (id & 65535) != 65535 && (id & 65535) != 1;
 }
 
-BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* result)
+static BOOL seenHeader(const ULONG* visited, ULONG offset)
+{
+    unsigned index = offset >> 2;
+    return (visited[index >> 5] & (1UL << (index & 31))) != 0;
+}
+
+static BOOL walkConventional(const struct PciConfig* config, ULONG device, UBYTE capability,
+    ULONG* result, ULONG* available)
 {
     ULONG status, header, offset;
+    ULONG found = 0;
 
     if (!result || !present(config, device) || !readConfig(config, device, 6, 2, &status)) {
         return FALSE;
@@ -18,6 +27,9 @@ BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capabili
 
     if (!(status & 16)) {
         *result = 0;
+        if (available) {
+            *available = 0;
+        }
 
         return TRUE;
     }
@@ -57,17 +69,48 @@ BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capabili
         }
 
         if ((value & 255) == capability) {
-            *result = offset;
+            if (!available) {
+                *result = offset;
+                return TRUE;
+            }
 
-            return TRUE;
+            if (found) {
+                return FALSE;
+            }
+
+            found = offset;
         }
 
         offset = value >> 8;
     }
 
-    *result = 0;
+    if (available) {
+        // The next link can point backwards. Check every visited header
+        // before treating configuration bytes as a BAR descriptor.
+        ULONG end = found;
+        if (found) {
+            do {
+                end += 4;
+            } while (end < 256 && !seenHeader(visited, end));
+        }
+
+        *available = end - found;
+    }
+
+    *result = found;
 
     return TRUE;
+}
+
+BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* result)
+{
+    return walkConventional(config, device, capability, result, NULL);
+}
+
+BOOL readBarCapability(const struct PciConfig* config, ULONG device, UBYTE capability,
+    ULONG* result, ULONG* available)
+{
+    return available && walkConventional(config, device, capability, result, available);
 }
 
 ULONG findCapability(const struct PciConfig* config, ULONG device, UBYTE capability)
@@ -79,28 +122,116 @@ ULONG findCapability(const struct PciConfig* config, ULONG device, UBYTE capabil
     return offset;
 }
 
-BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* result)
+static BOOL checkBarRange(struct PciResources* resources, unsigned index, ULONG end, BOOL complete)
+{
+    // A register range cannot start in the upper half of a wide BAR.
+    for (unsigned i = 0; i < index; ++i) {
+        if ((resources->bars[i].config & 7) == 4) {
+            ++i;
+            if (i == index) {
+                return FALSE;
+            }
+        }
+    }
+
+    struct PciBar* bar = &resources->bars[index];
+
+    if (complete || (resources->resizable & (1U << index))) {
+        return end <= bar->size;
+    }
+
+    // Only the minimum naturally aligned extent is known. In particular,
+    // a port offset says nothing about the I/O decoder's address width.
+    ULONG minimum = bar->config & 1 ? 4 : 16;
+    while (minimum < end) {
+        minimum += minimum;
+    }
+
+    if ((bar->address & (minimum - 1)) || ((bar->config & 7) == 2 && minimum > 0x100000)) {
+        return FALSE;
+    }
+
+    if (bar->size < minimum) {
+        bar->size = minimum;
+    }
+
+    return TRUE;
+}
+
+BOOL checkXhciBar(struct PciResources* resources, BOOL complete)
+{
+    // xHCI 1.2 sections 5.2.1, 5.3.3 and 5.4.8. The first port starts
+    // at BAR0 + CAPLENGTH + 0x400. Even without reading CAPLENGTH this
+    // requires at least a 2 KiB BAR, independent of MSI-X support.
+    if (!resources || resources->count != 6 || (resources->bars[0].config & 3)) {
+        return FALSE;
+    }
+
+    return checkBarRange(resources, 0, 0x800, complete);
+}
+
+// AHCI 1.3.1 sections 2.4 and 10.14. Both the BAR selector and the
+// offset are in dwords. Never access the index or data register here.
+BOOL checkSataBar(const struct PciConfig* config, ULONG device, struct PciResources* resources, BOOL complete)
+{
+    ULONG offset, available, revision, location;
+
+    // AHCI 1.3.1 sections 2.1.11 and 3. BAR5 is non-prefetchable
+    // 32-bit memory. Allow space for the global registers and at least
+    // one port. Only the driver can check the implemented port bitmap.
+    if (!resources || resources->count != 6 || (resources->bars[5].config & 15) ||
+        !checkBarRange(resources, 5, 0x180, complete)) {
+        return FALSE;
+    }
+
+    if (!readBarCapability(config, device, 0x12, &offset, &available)) {
+        return FALSE;
+    }
+
+    if (!offset) {
+        return TRUE;
+    }
+
+    if (available < 8 || !readConfig(config, device, offset + 2, 1, &revision) || revision != 0x10 ||
+        !readConfig(config, device, offset + 4, 4, &location) || location == 0xffffffff) {
+        return FALSE;
+    }
+
+    unsigned selector = location & 15;
+
+    if (selector == 15) {
+        // The pair follows the capability in configuration space.
+        return available >= 16;
+    }
+
+    if (selector < 4 || selector > 9) {
+        return FALSE;
+    }
+
+    ULONG end = ((location >> 4) & 0xfffff) * 4 + 8;
+
+    return checkBarRange(resources, selector - 4, end, complete);
+}
+
+// Public lookups stop at the first match. For sizing, check the entire
+// chain so another header cannot be mistaken for size data.
+static BOOL walkExtended(const struct PciConfig* config, ULONG device, UWORD capability,
+    ULONG* result, ULONG* visited, BOOL sizing)
 {
     if (!result || !present(config, device)) {
         return FALSE;
     }
 
-    ULONG visited[32] = {0};
     ULONG offset = 0x100;
+    ULONG found = 0;
 
     while (offset) {
-        if (offset < 0x100 || offset > 0xffc || (offset & 3)) {
+        if (offset < 0x100 || offset > 0xffc || (offset & 3) || seenHeader(visited, offset)) {
             return FALSE;
         }
 
         unsigned index = offset >> 2;
-        ULONG bit = 1UL << (index & 31);
-
-        if (visited[index >> 5] & bit) {
-            return FALSE;
-        }
-
-        visited[index >> 5] |= bit;
+        visited[index >> 5] |= 1UL << (index & 31);
 
         ULONG value;
 
@@ -109,19 +240,93 @@ BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capab
         }
 
         if (!value || value == 0xffffffff) {
+            if (sizing && (value || offset != 0x100)) {
+                return FALSE;
+            }
+
             break;
         }
 
         if ((value & 65535) == capability) {
-            *result = offset;
+            if (!sizing) {
+                *result = offset;
+                return TRUE;
+            }
 
-            return TRUE;
+            if (found || ((value >> 16) & 15) != 1) {
+                return FALSE;
+            }
+
+            found = offset;
         }
 
         offset = value >> 20;
     }
 
-    *result = 0;
+    *result = found;
+
+    return TRUE;
+}
+
+BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* result)
+{
+    ULONG visited[32] = {0};
+    return walkExtended(config, device, capability, result, visited, FALSE);
+}
+
+BOOL readBarSizes(const struct PciConfig* config, ULONG device, UBYTE shifts[6])
+{
+    for (unsigned i = 0; i < 6; ++i) {
+        shifts[i] = 0;
+    }
+
+    // Conventional PCI devices can mirror the first 256 bytes at 0x100.
+    ULONG express;
+    if (!readCapability(config, device, 0x10, &express)) {
+        return FALSE;
+    }
+    if (!express) {
+        return TRUE;
+    }
+
+    ULONG visited[32] = {0};
+    ULONG offset;
+    if (!walkExtended(config, device, 0x15, &offset, visited, TRUE)) {
+        return FALSE;
+    }
+    if (!offset) {
+        return TRUE;
+    }
+
+    // PCI Express Resizable BAR capability. Only the first control word
+    // gives the entry count. Use the selected size, never the maximum.
+    unsigned count = 0;
+    offset += 4;
+    do {
+        ULONG supported, control;
+
+        if (offset > 0xff8 || seenHeader(visited, offset) || seenHeader(visited, offset + 4) ||
+            !readConfig(config, device, offset, 4, &supported) ||
+            !readConfig(config, device, offset + 4, 4, &control)) {
+            return FALSE;
+        }
+
+        if (!count) {
+            count = (control >> 5) & 7;
+            if (!count || count > 6) {
+                return FALSE;
+            }
+        }
+
+        unsigned index = control & 7;
+        unsigned size = (control >> 8) & 63;
+        if (index >= 6 || shifts[index] || size >= 28 || !(supported & (1UL << (size + 4)))) {
+            return FALSE;
+        }
+
+        shifts[index] = 20 + size;
+        offset += 8;
+    } while (--count);
 
     return TRUE;
 }

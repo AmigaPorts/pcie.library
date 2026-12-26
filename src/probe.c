@@ -1,86 +1,222 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "probe.h"
+#include "capability.h"
 
-static BOOL probeRegister(const struct PciConfig* config, ULONG device, ULONG offset,
-    ULONG low, ULONG high, BOOL wide, ULONG probe, ULONG* low_mask, ULONG* high_mask)
+// PMCSR PowerState is independent of PME status and enables. Leave all
+// power management decisions to the firmware and the device driver.
+static BOOL readPowerState(const struct PciProbe* function, UBYTE* state)
 {
-    BOOL good = writeConfig(config, device, offset, 4, probe);
-
-    if (good && wide) {
-        good = writeConfig(config, device, offset + 4, 4, 0xffffffff);
-    }
-
-    if (good) {
-        good = readConfig(config, device, offset, 4, low_mask);
-    }
-
-    if (good && wide) {
-        good = readConfig(config, device, offset + 4, 4, high_mask);
-    }
-
-    // Do not short-circuit restoration when a transaction fails. Both halves
-    // are restored before any caller can use the function's resources again.
-    if (wide && !writeConfig(config, device, offset + 4, 4, high)) {
-        good = FALSE;
-    }
-
-    if (!writeConfig(config, device, offset, 4, low)) {
-        good = FALSE;
-    }
-
     ULONG value;
 
-    if (!readConfig(config, device, offset, 4, &value) || value != low) {
+    if (!readConfig(function->config, function->device, function->power_control, 2, &value) ||
+        value == 0xffff) {
+        return FALSE;
+    }
+
+    *state = value & 3;
+    return TRUE;
+}
+
+BOOL sameProbePower(const struct PciProbe* function)
+{
+    UBYTE current;
+
+    return !function->power_control ||
+        (readPowerState(function, &current) && current == function->power_state);
+}
+
+// PCI Express Device Status, bit 5. Outstanding non-posted requests
+// prevent new sizing writes. Always allow recovery of a register we wrote.
+BOOL probeRequestsIdle(const struct PciProbe* function)
+{
+    ULONG status;
+
+    if (function->device_status &&
+        (!readConfig(function->config, function->device, function->device_status, 2, &status) ||
+            (status & 0x20))) {
+        return FALSE;
+    }
+
+    return sameProbePower(function);
+}
+
+BOOL prepareProbe(struct PciProbe* function)
+{
+    ULONG power, express, available;
+
+    // A second capability header can occupy the status dword even
+    // when the register offset fits in conventional configuration space.
+    if (!readBarCapability(function->config, function->device, 0x01, &power, &available) ||
+        (power && available < 8)) {
+        return FALSE;
+    }
+
+    function->power_control = power ? power + 4 : 0;
+    if (power && !readPowerState(function, &function->power_state)) {
+        return FALSE;
+    }
+
+    if (!readBarCapability(function->config, function->device, 0x10, &express, &available) ||
+        (express && available < 12)) {
+        return FALSE;
+    }
+
+    function->device_status = express ? express + 10 : 0;
+    return probeRequestsIdle(function);
+}
+
+// A failed read invalidates the probe. Retry once to recover a register
+// already written by this operation. Never retry a mismatched value.
+static BOOL readForRestore(const struct PciProbe* function, ULONG offset, unsigned width,
+    ULONG* value, BOOL* good)
+{
+    if (readConfig(function->config, function->device, offset, width, value)) {
+        return TRUE;
+    }
+
+    *good = FALSE;
+    return readConfig(function->config, function->device, offset, width, value);
+}
+
+static BOOL readRegister(const struct PciProbe* function, ULONG offset, ULONG* value, BOOL* good)
+{
+    ULONG current;
+
+    return readForRestore(function, 0, 4, &current, good) && current == function->identity &&
+        readForRestore(function, 14, 1, &current, good) && current == function->header &&
+        readForRestore(function, offset, 4, value, good) &&
+        readForRestore(function, 4, 2, &current, good) && current == function->command;
+}
+
+static BOOL restoreRegister(const struct PciProbe* function, ULONG offset, ULONG original, ULONG mask)
+{
+    BOOL good = TRUE;
+    ULONG value;
+
+    if (!readRegister(function, offset, &value, &good) || value != mask ||
+        !writeConfig(function->config, function->device, offset, 4, original)) {
+        return FALSE;
+    }
+
+    return readConfig(function->config, function->device, offset, 4, &value) && value == original && good;
+}
+
+static BOOL sameTarget(const struct PciProbe* function, ULONG offset, ULONG low, ULONG high, BOOL wide)
+{
+    BOOL good = TRUE;
+    ULONG value;
+
+    return (!wide || (readConfig(function->config, function->device, offset + 4, 4, &value) && value == high)) &&
+        readRegister(function, offset, &value, &good) && value == low && good;
+}
+
+// Do not issue a sizing write using an assignment or command that changed
+// while reading device or power status. The upper half can move independently.
+static BOOL canProbe(const struct PciProbe* function, ULONG offset, ULONG low, ULONG high, BOOL wide)
+{
+    return (!function->device_status && !function->power_control) ||
+        (probeRequestsIdle(function) && sameTarget(function, offset, low, high, wide));
+}
+
+static BOOL probeRegister(const struct PciProbe* function, ULONG offset,
+    ULONG low, ULONG high, BOOL wide, ULONG probe, ULONG* low_mask, ULONG* high_mask)
+{
+    const struct PciConfig* config = function->config;
+    ULONG device = function->device;
+    ULONG value;
+    BOOL good = TRUE;
+
+    // Check both halves before sizing. The upper half is still a firmware
+    // assignment after the low write, so confirm it again before touching it.
+    if (!sameTarget(function, offset, low, high, wide)) {
+        return FALSE;
+    }
+
+    // writeConfig reports failure before issuing the store. A register
+    // we did not write must not be included in the recovery sequence.
+    if (!canProbe(function, offset, low, high, wide) || !writeConfig(config, device, offset, 4, probe)) {
+        return FALSE;
+    }
+
+    BOOL high_written = FALSE;
+    if (wide) {
+        // A device may already report the full upper mask in response
+        // to the low write. Leave that dword untouched and require the
+        // original value to return when we restore the low assignment.
+        if (!readRegister(function, offset + 4, &value, &good) || !good) {
+            good = FALSE;
+        } else if (value == high) {
+            high_written = canProbe(function, offset + 4, high, 0, FALSE) &&
+                writeConfig(config, device, offset + 4, 4, probe);
+            good = high_written;
+        } else if (value != 0xffffffff) {
+            good = FALSE;
+        }
+    }
+
+    BOOL have_low = readForRestore(function, offset, 4, low_mask, &good);
+    BOOL have_high = wide && readForRestore(function, offset + 4, 4, high_mask, &good);
+
+    // Check each mask again before replacing it. A failure on the high
+    // dword must not prevent recovery of a low dword we still own.
+    if (high_written && (!have_high || !restoreRegister(function, offset + 4, high, *high_mask))) {
         good = FALSE;
     }
 
-    if (wide && (!readConfig(config, device, offset + 4, 4, &value) || value != high)) {
+    if (!have_low || !restoreRegister(function, offset, low, *low_mask)) {
         good = FALSE;
+    }
+
+    if (wide && !high_written) {
+        return good && have_high && *high_mask == 0xffffffff &&
+            readConfig(config, device, offset + 4, 4, &value) && value == high;
     }
 
     return good;
 }
 
-BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciResources* resources)
+BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, struct PciBarSnapshot* snapshot)
 {
-    ULONG id, command, header;
-
-    if (!resources || !readConfig(config, device, 0, 4, &id) ||
-        (id & 65535) == 65535 || (id & 65535) == 1 ||
-        !readConfig(config, device, 4, 2, &command) || (command & 3) ||
-        !readConfig(config, device, 14, 1, &header)) {
-        return FALSE;
-    }
-
     header &= 0x7f;
 
-    if (header > 1) {
+    if (!snapshot || header > 1) {
         return FALSE;
     }
 
-    struct PciResources result = {0};
-
-    result.count = header ? 2 : 6;
-
-    ULONG saved[6], rom;
+    unsigned count = header ? 2 : 6;
+    ULONG* saved = snapshot->bars;
     ULONG rom_offset = header ? 0x38 : 0x30;
 
     // Snapshot and validate the complete header before the first write.
-    for (unsigned i = 0; i < result.count; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         if (!readConfig(config, device, 0x10 + 4 * i, 4, &saved[i])) {
             return FALSE;
         }
     }
 
-    if (!readConfig(config, device, rom_offset, 4, &rom)) {
+    if (!readConfig(config, device, rom_offset, 4, &snapshot->rom) ||
+        !readBarSizes(config, device, snapshot->shifts)) {
         return FALSE;
     }
 
-    for (unsigned i = 0; i < result.count; ++i) {
+    if (header && !readBridgeForwarding(config, device, &snapshot->forwarding)) {
+        return FALSE;
+    }
+
+    // A zero standard BAR can still need placement. A zero expansion ROM
+    // has neither an enabled mapping nor an address to reserve.
+    snapshot->probe_decode = snapshot->rom ? 2 : 0;
+    snapshot->memory_probes = 0;
+    snapshot->skip_rom = FALSE;
+    unsigned memory = 0;
+
+    for (unsigned i = 0; i < count; ++i) {
         if (saved[i] & 1) {
             if (saved[i] & 2) {
                 return FALSE;
             }
+
+            snapshot->probe_decode |= 1;
         } else {
             unsigned type = saved[i] & 6;
 
@@ -88,8 +224,19 @@ BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciReso
                 return FALSE;
             }
 
+            // A live size covers the entire BAR, including its upper
+            // dword. Only unknown memory sizes require a mask write.
+            if (!snapshot->shifts[i]) {
+                snapshot->probe_decode |= 2;
+                snapshot->memory_probes |= 1U << i;
+            }
+
+            if (type != 2) {
+                memory |= 1U << i;
+            }
+
             if (type == 4) {
-                if (i + 1 == result.count) {
+                if (i + 1 == count) {
                     return FALSE;
                 }
 
@@ -98,13 +245,73 @@ BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciReso
         }
     }
 
+    // Validate every described BAR before touching any other register.
+    // A resizable entry names the low dword of a memory BAR.
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned shift = snapshot->shifts[i];
+        if (!shift) {
+            continue;
+        }
+
+        if (!(memory & (1U << i)) || (!(saved[i] & 4) && shift >= 32)) {
+            return FALSE;
+        }
+
+        uint64_t address = saved[i] & ~UINT64_C(15);
+        if (saved[i] & 4) {
+            address |= (uint64_t)saved[i + 1] << 32;
+        }
+
+        if (address & ((UINT64_C(1) << shift) - 1)) {
+            return FALSE;
+        }
+    }
+
+    snapshot->count = count;
+    return TRUE;
+}
+
+static BOOL readResources(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
+    struct PciResources* resources, BOOL include_unassigned_rom)
+{
+    if (!snapshot || !resources || (snapshot->count != 2 && snapshot->count != 6)) {
+        return FALSE;
+    }
+
+    // Explicit probing still requires both spaces disabled. Catalog
+    // discovery can keep the space with no sizing writes active.
+    if (function && (function->command & (include_unassigned_rom ? 3 : snapshot->probe_decode))) {
+        return FALSE;
+    }
+
+    const ULONG* saved = snapshot->bars;
+    ULONG rom = snapshot->rom;
+    ULONG rom_offset = snapshot->count == 2 ? 0x38 : 0x30;
+    struct PciResources result = {.count = snapshot->count};
+
     for (unsigned i = 0; i < result.count; ++i) {
         BOOL wide = (saved[i] & 7) == 4;
+        if (wide && i + 1 == result.count) {
+            return FALSE;
+        }
+
         ULONG high = wide ? saved[i + 1] : 0, low_mask = 0, high_mask = 0;
 
-        if (!probeRegister(config, device, 0x10 + 4 * i, saved[i], high, wide,
-                0xffffffff, &low_mask, &high_mask) ||
-            !decodeBar(saved[i], high, low_mask, high_mask, &result.bars[i])) {
+        if (snapshot->shifts[i]) {
+            // Preserve the hardware attributes and the complete 64-bit
+            // mask expected by the allocator without writing either half.
+            uint64_t mask = UINT64_MAX << snapshot->shifts[i];
+            low_mask = (ULONG)mask | (saved[i] & 15);
+            high_mask = mask >> 32;
+            result.resizable |= 1U << i;
+        } else if (!saved[i] && !(snapshot->memory_probes & (1U << i))) {
+            continue;
+        } else if (!function || !probeRegister(function, 0x10 + 4 * i, saved[i], high, wide,
+                       0xffffffff, &low_mask, &high_mask)) {
+            return FALSE;
+        }
+
+        if (!decodeBar(saved[i], high, low_mask, high_mask, &result.bars[i])) {
             return FALSE;
         }
 
@@ -113,15 +320,42 @@ BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciReso
         }
     }
 
-    ULONG mask;
+    if (!include_unassigned_rom && snapshot->skip_rom) {
+        result.disabled_rom = rom;
+    } else if (rom || include_unassigned_rom) {
+        ULONG mask;
 
-    // Keep the expansion-ROM enable bit clear throughout sizing.
-    if (!probeRegister(config, device, rom_offset, rom, 0, FALSE, 0xfffff800, &mask, NULL) ||
-        !decodeRomBar(rom, mask, &result.rom)) {
+        // Keep the expansion-ROM enable bit clear throughout sizing.
+        if (!function || !probeRegister(function, rom_offset, rom, 0, FALSE, 0xfffff800, &mask, NULL) ||
+            !decodeRomBar(rom, mask, &result.rom)) {
+            return FALSE;
+        }
+    }
+
+    if (function && !sameProbePower(function)) {
         return FALSE;
     }
 
     *resources = result;
 
     return TRUE;
+}
+
+BOOL probeSavedBars(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
+    struct PciResources* resources)
+{
+    return readResources(function, snapshot, resources, FALSE);
+}
+
+BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciResources* resources)
+{
+    struct PciBarSnapshot snapshot;
+    struct PciProbe function = {.config = config, .device = device};
+
+    return resources && readConfig(config, device, 0, 4, &function.identity) &&
+        (function.identity & 65535) != 65535 && (function.identity & 65535) != 1 &&
+        readConfig(config, device, 14, 1, &function.header) &&
+        readConfig(config, device, 4, 2, &function.command) &&
+        snapshotBars(config, device, function.header, &snapshot) &&
+        prepareProbe(&function) && readResources(&function, &snapshot, resources, TRUE);
 }

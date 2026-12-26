@@ -8,7 +8,93 @@ struct PciResources {
     struct PciBar bars[6];
     struct PciBar rom;
     UBYTE count;
+    UBYTE resizable;
+    // Pending catalog only. Zero slots outside the host windows that
+    // cannot receive a placement and are not required by a capability.
+    UBYTE skip_zero;
+    // Keep the status offsets and PMCSR PowerState from the read-only
+    // pass until the pending assignment is replaced by sized resources.
+    UBYTE device_status;
+    UBYTE power_control, power_state;
+    // Nonzero for an inactive expansion ROM left unsized by discovery.
+    // Preserve its register separately from known, sized resources.
+    ULONG disabled_rom;
 };
+
+struct PciForwarding {
+    ULONG registers[7];
+    UBYTE io_control;
+};
+
+// Type 1 bus numbers and forwarding windows. Exclude Secondary Status.
+static inline BOOL readBridgeForwarding(const struct PciConfig* config, ULONG device,
+    struct PciForwarding* forwarding)
+{
+    for (unsigned i = 0; i < sizeof(forwarding->registers) / sizeof(forwarding->registers[0]); ++i) {
+        unsigned offset = 0x18 + 4 * i;
+
+        if (!readConfig(config, device, offset, offset == 0x1c ? 2 : 4, &forwarding->registers[i])) {
+            return FALSE;
+        }
+    }
+
+    // Keep only ISA Enable, VGA Enable and VGA 16-bit Decode. Other
+    // Bridge Control fields include status unrelated to forwarding.
+    ULONG control;
+
+    if (!readConfig(config, device, 0x3e, 2, &control) || control == 0xffff) {
+        return FALSE;
+    }
+
+    forwarding->io_control = control & 0x1c;
+    return TRUE;
+}
+
+static inline BOOL sameForwarding(const struct PciForwarding* saved, const struct PciForwarding* current)
+{
+    for (unsigned i = 0; i < sizeof(saved->registers) / sizeof(saved->registers[0]); ++i) {
+        if (saved->registers[i] != current->registers[i]) {
+            return FALSE;
+        }
+    }
+
+    return saved->io_control == current->io_control;
+}
+
+// Read the original assignments while decoding is still in its firmware
+// state. Keep exclusive access from this snapshot through command restore.
+struct PciBarSnapshot {
+    ULONG bars[6];
+    struct PciForwarding forwarding;
+    ULONG rom;
+    UBYTE count;
+    UBYTE shifts[6];
+    // Command register decode bits required off for catalog sizing.
+    UBYTE probe_decode;
+    // Low slots of memory BARs still requiring a sizing write.
+    UBYTE memory_probes;
+    // Retain a disabled ROM's register for revalidation without sizing it.
+    UBYTE skip_rom;
+};
+
+struct PciProbe {
+    const struct PciConfig* config;
+    ULONG device, identity, header, command;
+    UBYTE device_status;
+    UBYTE power_control, power_state;
+};
+
+// Check for power transitions even on conventional PCI functions without
+// PCIe Device Status. Neither check establishes exclusive access.
+BOOL prepareProbe(struct PciProbe* function);
+BOOL probeRequestsIdle(const struct PciProbe* function);
+BOOL sameProbePower(const struct PciProbe* function);
+
+BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, struct PciBarSnapshot* snapshot);
+// Catalog discovery never sizes an unassigned expansion ROM. Pass NULL
+// for the probe when live sizes cover every standard BAR.
+BOOL probeSavedBars(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
+    struct PciResources* resources);
 
 // Internal operation for a library-owned function. The caller must
 // exclude configuration changes and all users of its resources for the entire

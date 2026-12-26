@@ -10,13 +10,13 @@ struct Assignment {
     unsigned index;
     uint64_t address;
     ULONG logical;
-    BOOL applied;
+    uint64_t current;
 };
 
 struct BridgeDecode {
     struct BridgeDecode* next;
     ULONG slot;
-    uint64_t first[2], last[2];
+    struct PciBridgeWindow memory[2];
     BOOL enabled;
 };
 
@@ -36,18 +36,12 @@ struct Placement {
 static BOOL bridgeWindows(struct Placement* search, const struct PciDevice* device)
 {
     struct ExecBase* SysBase = search->pool.exec;
-    const struct PciConfig* config = device->config;
     ULONG slot = device->info.function.device;
-    ULONG mem, pref, base_high = 0, limit_high = 0;
+    const ULONG* forwarding = device->info.forwarding.registers;
+    struct PciBridgeWindow memory[2];
 
-    if (!readConfig(config, slot, 0x20, 4, &mem) ||
-        !readConfig(config, slot, 0x24, 4, &pref) || (mem & 0x000f000f) ||
-        (pref & 15) != ((pref >> 16) & 15) || (pref & 15) > 1) {
-        return FALSE;
-    }
-
-    if ((pref & 1) && (!readConfig(config, slot, 0x28, 4, &base_high) ||
-        !readConfig(config, slot, 0x2c, 4, &limit_high))) {
+    // Plan from the same configuration that must still match at publication.
+    if (!decodeBridgeMemory(forwarding[2], forwarding[3], forwarding[4], forwarding[5], memory)) {
         return FALSE;
     }
 
@@ -59,10 +53,8 @@ static BOOL bridgeWindows(struct Placement* search, const struct PciDevice* devi
 
     bridge->slot = slot;
     bridge->enabled = (device->info.command & 2) != 0;
-    bridge->first[0] = (uint64_t)(mem & 0xfff0) << 16;
-    bridge->last[0] = (mem & 0xfff00000) | 0xfffff;
-    bridge->first[1] = ((uint64_t)base_high << 32) | ((uint64_t)(pref & 0xfff0) << 16);
-    bridge->last[1] = ((uint64_t)limit_high << 32) | (pref & 0xfff00000) | 0xfffff;
+    bridge->memory[0] = memory[0];
+    bridge->memory[1] = memory[1];
     bridge->next = search->bridges;
     search->bridges = bridge;
 
@@ -157,6 +149,12 @@ static uint64_t nextAddress(const struct Placement* search, uint64_t first, uint
             continue;
         }
 
+        // Without a ROM size we cannot place another BAR at or above
+        // its saved base within the ROM's 32-bit address space.
+        if (d->resources.disabled_rom) {
+            exclude(first, last, d->resources.disabled_rom, UINT32_MAX, &next);
+        }
+
         for (unsigned i = 0; i <= d->resources.count; ++i) {
             const struct PciBar* bar = i == d->resources.count ? &d->resources.rom : &d->resources.bars[i];
 
@@ -175,28 +173,38 @@ static uint64_t nextAddress(const struct Placement* search, uint64_t first, uint
     for (const struct BridgeDecode* b = search->bridges; b; b = b->next) {
         if (!ancestor(search, b->slot)) {
             for (unsigned i = 0; i < 2; ++i) {
-                exclude(first, last, b->first[i], b->last[i], &next);
+                exclude(first, last, b->memory[i].first, b->memory[i].last, &next);
             }
 
             continue;
         }
+
+        // Discovery requires a single route for the entire BAR. Skip the
+        // intersection, keeping the unique part of either window available.
+        const struct PciBridgeWindow* mem = &b->memory[0];
+        const struct PciBridgeWindow* pref = &b->memory[1];
+        uint64_t start = mem->first > pref->first ? mem->first : pref->first;
+        uint64_t end = mem->last < pref->last ? mem->last : pref->last;
+
+        exclude(first, last, start, end, &next);
 
         // Only an already enabled, forwarding bridge can supply a child BAR.
         // Non-prefetchable registers cannot live behind a prefetchable window.
         uint64_t following = UINT64_MAX;
 
         for (unsigned i = 0; b->enabled && i < (search->bar->config & 8 ? 2U : 1U); ++i) {
-            if (b->first[i] > b->last[i]) {
+            const struct PciBridgeWindow* window = &b->memory[i];
+            if (window->first > window->last) {
                 continue;
             }
 
-            if (b->first[i] <= first && last <= b->last[i]) {
+            if (window->first <= first && last <= window->last) {
                 following = first;
                 break;
             }
 
-            if (b->first[i] > first && b->first[i] < following) {
-                following = b->first[i];
+            if (window->first > first && window->first < following) {
+                following = window->first;
             }
         }
 
@@ -270,15 +278,7 @@ static BOOL placeInWindow(APTR context, ULONG flags, uint64_t bus, uint64_t gues
 
 static BOOL eligible(const struct PciDevice* device)
 {
-    return device->resources_prepared && !(device->info.function.header_type & 0x7f) &&
-        !(device->info.command & 7) && !device->board.owner;
-}
-
-static BOOL needsAddress(const struct PciDevice* device, unsigned index)
-{
-    const struct PciBar* bar = &device->resources.bars[index];
-
-    return bar->size && !(bar->config & 1) && (!bar->address || !device->mappings.bars[index]);
+    return device->resources_prepared && canAssignPciBars(device);
 }
 
 static BOOL planHost(struct Placement* search, const struct PciHost* host)
@@ -289,7 +289,7 @@ static BOOL planHost(struct Placement* search, const struct PciHost* host)
     for (struct PciDevice* d = search->catalog->first; d; d = d->next) {
         if (d->config == &host->config && eligible(d)) {
             for (unsigned i = 0; i < d->resources.count; ++i) {
-                if (needsAddress(d, i)) {
+                if (needsPciAddress(d, i)) {
                     sizes |= d->resources.bars[i].size;
                 }
             }
@@ -322,7 +322,7 @@ static BOOL planHost(struct Placement* search, const struct PciHost* host)
             }
 
             for (unsigned i = 0; i < d->resources.count; ++i) {
-                if (d->resources.bars[i].size != size || !needsAddress(d, i)) {
+                if (d->resources.bars[i].size != size || !needsPciAddress(d, i)) {
                     continue;
                 }
 
@@ -341,7 +341,8 @@ static BOOL planHost(struct Placement* search, const struct PciHost* host)
                         return FALSE;
                     }
 
-                    *a = (struct Assignment){search->assignments, d, i, search->address, search->logical, FALSE};
+                    *a = (struct Assignment){search->assignments, d, i, search->address, search->logical,
+                        d->resources.bars[i].config};
                     search->assignments = a;
                 }
             }
@@ -351,61 +352,207 @@ static BOOL planHost(struct Placement* search, const struct PciHost* host)
     return TRUE;
 }
 
-static BOOL matchesAddress(const struct Assignment* a, uint64_t value)
+static BOOL sameFunction(const struct PciDevice* d)
 {
-    const struct PciDevice* d = a->device;
-    ULONG slot = d->info.function.device, offset = 0x10 + 4 * a->index;
-    BOOL wide = (d->resources.bars[a->index].config & 6) == 4;
+    ULONG slot = d->info.function.device;
+
+    if (d->resources.resizable) {
+        UBYTE shifts[6];
+        if (!readBarSizes(d->config, slot, shifts)) {
+            return FALSE;
+        }
+
+        for (unsigned i = 0; i < 6; ++i) {
+            if (d->resources.resizable & (1U << i)) {
+                if (!shifts[i] || d->resources.bars[i].size != (UINT64_C(1) << shifts[i])) {
+                    return FALSE;
+                }
+            } else if (shifts[i]) {
+                return FALSE;
+            }
+        }
+    }
+
+    return checkCatalogFunction(d);
+}
+
+static BOOL matchesAddress(const struct PciDevice* d, unsigned index, uint64_t value)
+{
+    ULONG slot = d->info.function.device, offset = 0x10 + 4 * index;
+    BOOL wide = (value & 7) == 4;
     ULONG low, high;
 
     return readConfig(d->config, slot, offset, 4, &low) && low == (ULONG)value &&
         (!wide || (readConfig(d->config, slot, offset + 4, 4, &high) && high == (ULONG)(value >> 32)));
 }
 
-static BOOL writeAddress(const struct Assignment* a, uint64_t value)
+static BOOL sameBridge(const struct PciDevice* bridge)
 {
-    const struct PciDevice* d = a->device;
-    ULONG slot = d->info.function.device, offset = 0x10 + 4 * a->index;
-    BOOL wide = (d->resources.bars[a->index].config & 6) == 4;
+    struct PciForwarding current;
 
-    BOOL upper = !wide || writeConfig(d->config, slot, offset + 4, 4, value >> 32);
-    BOOL lower = writeConfig(d->config, slot, offset, 4, (ULONG)value);
-
-    return upper && lower && matchesAddress(a, value);
+    return readBridgeForwarding(bridge->config, bridge->info.function.device, &current) &&
+        sameForwarding(&bridge->info.forwarding, &current);
 }
 
-static BOOL applyAssignments(struct Assignment* assignments)
+// A sibling bridge can also start forwarding the proposed address. During
+// rollback only the configuration route must still lead to the same device.
+static BOOL checkBridges(const struct PciCatalog* catalog, const struct PciDevice* target, BOOL restoring)
 {
-    for (struct Assignment* a = assignments; a; a = a->next) {
-        struct PciDevice* d = a->device;
-        const struct PciBar* bar = &d->resources.bars[a->index];
-        ULONG identity, command;
-        ULONG slot = d->info.function.device;
+    if (restoring && (target->info.function.device >> 8) == target->config->first_bus) {
+        return TRUE;
+    }
 
-        if (!readConfig(d->config, slot, 0, 4, &identity) ||
-            identity != ((ULONG)d->info.function.device_id << 16 | d->info.function.vendor_id) ||
-            !readConfig(d->config, slot, 4, 2, &command) || command != d->info.command ||
-            !matchesAddress(a, bar->config)) {
+    for (const struct PciDevice* d = catalog->first; d; d = d->next) {
+        if (d->config != target->config || (d->info.function.header_type & 0x7f) != 1) {
+            continue;
+        }
+
+        if (restoring) {
+            ULONG numbers;
+
+            if (!readConfig(d->config, d->info.function.device, 0x18, 4, &numbers) ||
+                numbers != d->info.forwarding.registers[0]) {
+                return FALSE;
+            }
+        } else if (!sameBridge(d)) {
             return FALSE;
         }
 
-        a->applied = TRUE;
-
-        if (!writeAddress(a, a->address | (bar->config & 15))) {
-            if (!writeAddress(a, bar->config)) {
-                return FALSE;
-            }
-
-            a->applied = FALSE;
+        if (!sameFunction(d)) {
+            return FALSE;
         }
     }
 
-    for (const struct Assignment* a = assignments; a; a = a->next) {
-        if (a->applied) {
-            struct PciBar* bar = &a->device->resources.bars[a->index];
+    return TRUE;
+}
 
+// An enabled controller can move onto a proposed address while another
+// board is being sized. Check the reservations as well as the targets.
+static BOOL sameReservations(const struct PciCatalog* catalog, const struct Assignment* assignments)
+{
+    for (const struct PciDevice* d = catalog->first; d; d = d->next) {
+        const struct PciResources* resources = &d->resources;
+        ULONG offset = resources->count == 2 ? 0x38 : 0x30;
+        ULONG rom = resources->disabled_rom ? resources->disabled_rom : (ULONG)resources->rom.config;
+        ULONG observed;
+
+        for (unsigned i = 0; i < resources->count; ++i) {
+            uint64_t value = resources->bars[i].config;
+
+            for (const struct Assignment* a = assignments; a; a = a->next) {
+                if (a->device == d && a->index == i) {
+                    value = a->current;
+                    break;
+                }
+            }
+
+            if (!matchesAddress(d, i, value)) {
+                return FALSE;
+            }
+
+            if ((value & 7) == 4) {
+                ++i;
+            }
+        }
+
+        if ((resources->count == 2 && !sameBridge(d)) ||
+            !readConfig(d->config, d->info.function.device, offset, 4, &observed) ||
+            observed != rom || !sameFunction(d)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+BOOL checkPciReservations(const struct PciCatalog* catalog)
+{
+    return sameReservations(catalog, NULL);
+}
+
+enum AddressResult {
+    ADDRESS_FAILED,
+    ADDRESS_REJECTED,
+    ADDRESS_WRITTEN
+};
+
+static enum AddressResult writeAddress(const struct PciCatalog* catalog, struct Assignment* a, uint64_t value)
+{
+    const struct PciDevice* d = a->device;
+    ULONG offset = 0x10 + 4 * a->index;
+    unsigned halves = (value & 7) == 4 ? 2 : 1;
+    BOOL restoring = value == d->resources.bars[a->index].config;
+
+    // Keep the exact intermediate value so rollback can check the same
+    // ownership conditions, including a failure between the two halves.
+    while (halves) {
+        unsigned index = --halves;
+        ULONG word = index ? value >> 32 : (ULONG)value;
+        uint64_t previous = a->current;
+        uint64_t next = index ? ((uint64_t)word << 32) | (ULONG)previous : value;
+
+        if (next == previous) {
+            continue;
+        }
+
+        if (!checkBridges(catalog, d, restoring) ||
+            !matchesAddress(d, a->index, a->current) || !sameFunction(d)) {
+            return ADDRESS_FAILED;
+        }
+
+        if (!writeConfig(d->config, d->info.function.device, offset + 4 * index, 4, word)) {
+            return ADDRESS_REJECTED;
+        }
+
+        a->current = next;
+
+        if (!matchesAddress(d, a->index, a->current)) {
+            // A device may ignore an unsupported assignment.
+            if (matchesAddress(d, a->index, previous)) {
+                a->current = previous;
+                return ADDRESS_REJECTED;
+            }
+
+            return ADDRESS_FAILED;
+        }
+
+        if (!sameFunction(d)) {
+            return ADDRESS_FAILED;
+        }
+    }
+
+    return ADDRESS_WRITTEN;
+}
+
+static BOOL applyAssignments(const struct PciCatalog* catalog, struct Assignment* assignments)
+{
+    if (!checkPciReservations(catalog)) {
+        return FALSE;
+    }
+
+    for (struct Assignment* a = assignments; a; a = a->next) {
+        const struct PciBar* bar = &a->device->resources.bars[a->index];
+
+        enum AddressResult result = writeAddress(catalog, a, a->address | (bar->config & 15));
+
+        // A device can reject a placement and stay unmapped. A changed
+        // configuration invalidates the plan for the whole catalog.
+        if (result == ADDRESS_FAILED ||
+            (result == ADDRESS_REJECTED && writeAddress(catalog, a, bar->config) != ADDRESS_WRITTEN)) {
+            return FALSE;
+        }
+    }
+
+    if (assignments && !sameReservations(catalog, assignments)) {
+        return FALSE;
+    }
+
+    for (const struct Assignment* a = assignments; a; a = a->next) {
+        struct PciBar* bar = &a->device->resources.bars[a->index];
+
+        if (a->current != bar->config) {
             bar->address = a->address;
-            bar->config = a->address | (bar->config & 15);
+            bar->config = a->current;
             a->device->board.base_address[a->index] = a->logical;
             a->device->board.base_size[a->index] = (ULONG)bar->mask;
             a->device->mappings.bars[a->index] = a->logical;
@@ -434,15 +581,15 @@ BOOL assignUnmappedBars(struct ExecBase* SysBase, APTR tree_base, const struct P
         freeAllocationRanges(&search.pool);
     }
 
-    good = good && applyAssignments(search.assignments);
+    good = good && applyAssignments(search.catalog, search.assignments);
 
     while (search.assignments) {
         struct Assignment* a = search.assignments;
 
         search.assignments = a->next;
 
-        if (!good && a->applied) {
-            writeAddress(a, a->device->resources.bars[a->index].config);
+        if (!good && a->current != a->device->resources.bars[a->index].config) {
+            writeAddress(search.catalog, a, a->device->resources.bars[a->index].config);
         }
 
         freePciData(SysBase, a, sizeof(*a));
