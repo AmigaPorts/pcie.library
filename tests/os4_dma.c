@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
+#include "dma_mapping.h"
 #include "host.h"
 
 #include <exec/exec.h>
@@ -10,13 +11,16 @@
 #error Build with the AmigaOS 4 SDK
 #endif
 
-#define CHECK(test) do { if (!(test)) { return __LINE__; } } while (0)
+// A process exit code may be truncated to eight bits.
+#define CHECK(test) do { if (!(test)) { return (__LINE__ & 255) ? __LINE__ : 255; } } while (0)
 
 static struct MMUIFace mmu;
 static struct ExecBase sys;
 static ULONG page_size = 4096;
+static ULONG alignment = 64;
 static ULONG physical_start = 0x02000000;
 static ULONG active, interfaces, skipped, denied;
+static ULONG denied_attrs = MEMATTRF_NOT_MAPPED;
 static UBYTE arena[80 * 1024] __attribute__((aligned(8192)));
 static UBYTE* buffer;
 static BOOL fail_data, fail_record, fail_mmu;
@@ -39,10 +43,10 @@ static APTR allocate(struct ExecIFace* self, uint32 size, const struct TagItem* 
 
     if (tags[1].ti_Tag != AVT_Lock || !tags[1].ti_Data ||
         tags[2].ti_Tag != AVT_Contiguous || !tags[2].ti_Data ||
-        tags[3].ti_Tag != AVT_Alignment || tags[3].ti_Data != 64 ||
-        tags[4].ti_Tag != AVT_PhysicalAlignment || tags[4].ti_Data != 64 ||
+        tags[3].ti_Tag != AVT_Alignment || tags[3].ti_Data != alignment ||
+        tags[4].ti_Tag != AVT_PhysicalAlignment || tags[4].ti_Data != alignment ||
         tags[5].ti_Tag != AVT_ClearWithValue || tags[5].ti_Data ||
-        tags[6].ti_Tag != TAG_DONE || size % 64 || size > sizeof(arena) - 64 || buffer) {
+        tags[6].ti_Tag != TAG_DONE || size % alignment || size > sizeof(arena) - alignment || buffer) {
         abort();
     }
 
@@ -51,7 +55,7 @@ static APTR allocate(struct ExecIFace* self, uint32 size, const struct TagItem* 
     }
 
     ++active;
-    buffer = arena + 64;
+    buffer = arena + alignment;
     memset(buffer, 0, size);
     return buffer;
 }
@@ -108,7 +112,7 @@ static ULONG attributes(struct MMUIFace* self, APTR page, ULONG flags)
         abort();
     }
 
-    return (ULONG)page == denied ? MEMATTRF_NOT_MAPPED : MEMATTRF_READ_WRITE | MEMATTRF_CHANGED;
+    return (ULONG)page == denied ? denied_attrs : MEMATTRF_READ_WRITE | MEMATTRF_CHANGED;
 }
 
 static BOOL supervisor;
@@ -199,6 +203,28 @@ int main(void)
     physical_start = range.logical;
     CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
 
+    // Both endpoints translate correctly even when an interior page of
+    // the second host's DMA window resolves to its BAR instead of RAM.
+    b.resources_prepared = TRUE;
+    b.resources.count = 6;
+    b.resources.bars[0] = (struct PciBar){.address = other.bus + 4096, .size = 4096};
+    b.mappings.bars[0] = 0xe0000000;
+    CHECK(!allocateBoardDma(&sys, &hosts, &a.board, size, 0));
+    CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
+    b.resources.bars[0].address = other.bus + 0x20000;
+    b.mappings.bars[0] = (ULONG)arena + 4096;
+    CHECK(!allocateBoardDma(&sys, &hosts, NULL, size, 0));
+    CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
+    b.mappings.bars[0] = 0xe0000000;
+    b.resources.bars[0].address = other.bus + size;
+    CHECK(!allocateBoardDma(&sys, &hosts, NULL, size - 63, 0));
+    CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
+    // Immediately adjacent to the requested bytes is safe.
+    APTR adjacent = allocateBoardDma(&sys, &hosts, NULL, size - 64, 0);
+    CHECK(adjacent == arena + 64);
+    CHECK(releaseBoardDma(&sys, &hosts, NULL, adjacent, 0));
+    b.resources_prepared = FALSE;
+
     memset(arena, 0x5a, sizeof(arena));
     UBYTE* ptr = allocateBoardDma(&sys, &hosts, &a.board, size - 1, 0);
     CHECK(ptr == arena + 64 && active == 2 && !interfaces);
@@ -218,6 +244,94 @@ int main(void)
     CHECK(!boardLogicalToPhysical(&hosts, &a.board, ptr));
     CHECK(!boardPhysicalToLogical(&hosts, &a.board, (APTR)0x90000040));
     CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
+
+    alignment = page_size;
+    first.dma.alignment = second.dma.alignment = hosts.shared_dma.alignment = alignment;
+
+    // The same buffer crosses a 2 MiB boundary on one bus and a 1 GiB
+    // boundary on the other. The mock Exec skips one page before the block.
+    const ULONG first_boundary = 0x7f400000, second_boundary = 0x80000000;
+    range.bus = first_boundary - 3 * page_size;
+    other.bus = second_boundary - 3 * page_size;
+
+    // Fail on each page in turn, including the short last page. No part of
+    // the rejected block may remain locked or visible to either board.
+    const ULONG span = 4 * page_size - 257;
+    const ULONG rejected[] = {MEMATTRF_NOT_MAPPED, MEMATTRF_READ_ONLY};
+    for (ULONG offset = 0; offset < span; offset += page_size) {
+        ULONG page = (ULONG)arena + alignment + offset;
+
+        denied = page;
+        for (unsigned i = 0; i < sizeof(rejected) / sizeof(*rejected); ++i) {
+            unsigned previous = lookups;
+            denied_attrs = rejected[i];
+            CHECK(!allocateBoardDma(&sys, &hosts, &a.board, span, 0));
+            CHECK(lookups - previous == offset / page_size);
+            CHECK(!active && !interfaces && !buffer && !supervisor && dmaMemoryIdle(&hosts.shared_dma));
+        }
+        denied = 0;
+
+        skipped = page;
+        CHECK(!allocateBoardDma(&sys, &hosts, &b.board, span, 0));
+        CHECK(!active && !interfaces && !buffer && !supervisor && dmaMemoryIdle(&hosts.shared_dma));
+        skipped = 0;
+
+        CHECK(!boardLogicalToPhysical(&hosts, &a.board, arena + alignment));
+        CHECK(!boardPhysicalToLogical(&hosts, &b.board, (APTR)((ULONG)other.bus + alignment)));
+    }
+
+    // A page-sized reservation must expose only the requested bytes through
+    // both address vectors, even when the last page is almost empty.
+    const ULONG requests[] = {span, 1, 256, 4095, 4096, 4097, 8192, 8193};
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        ULONG bytes = requests[i];
+        ULONG reserved = (bytes + alignment - 1) & ~(alignment - 1);
+        ULONG bus = (ULONG)other.bus + alignment;
+
+        memset(arena, 0x5a, sizeof(arena));
+        ptr = allocateBoardDma(&sys, &hosts, NULL, bytes, 0);
+        CHECK(ptr == arena + alignment && !interfaces);
+        CHECK(ptr[-1] == 0x5a && !ptr[reserved - 1] && ptr[reserved] == 0x5a);
+
+        // The locked CPU page is shared even though the boards see different
+        // bus addresses. Only the requested span belongs to this allocation.
+        ULONG cpu = physical_start + alignment;
+        ULONG mapped = 0;
+        CHECK(dmaPhysicalAddress(&hosts.shared_dma, (ULONG)ptr, &mapped));
+        CHECK(mapped == cpu && mapped != (ULONG)ptr);
+        CHECK(dmaPhysicalAddress(&hosts.shared_dma, (ULONG)ptr + bytes - 1, &mapped));
+        CHECK(mapped == cpu + bytes - 1);
+        CHECK(!dmaPhysicalAddress(&hosts.shared_dma, (ULONG)ptr + bytes, &mapped));
+        CHECK(dmaVirtualAddress(&hosts.shared_dma, cpu + bytes - 1, &mapped));
+        CHECK(mapped == (ULONG)ptr + bytes - 1);
+        CHECK(!dmaVirtualAddress(&hosts.shared_dma, cpu + bytes, &mapped));
+
+        if (bytes > 2 * page_size) {
+            UBYTE* boundary = ptr + 2 * page_size;
+            CHECK(dmaPhysicalAddress(&hosts.shared_dma, (ULONG)boundary, &mapped));
+            CHECK(mapped == cpu + 2 * page_size);
+            CHECK(!dmaVirtualAddress(&hosts.shared_dma, first_boundary, &mapped));
+            CHECK(!dmaVirtualAddress(&hosts.shared_dma, second_boundary, &mapped));
+            CHECK(!boardPhysicalToLogical(&hosts, &a.board, (APTR)(cpu + 2 * page_size)));
+            CHECK(!boardPhysicalToLogical(&hosts, &b.board, (APTR)(cpu + 2 * page_size)));
+            CHECK(boardLogicalToPhysical(&hosts, &a.board, boundary) == (APTR)first_boundary);
+            CHECK(boardLogicalToPhysical(&hosts, &b.board, boundary) == (APTR)second_boundary);
+            CHECK(boardPhysicalToLogical(&hosts, &a.board, (APTR)first_boundary) == boundary);
+            CHECK(boardPhysicalToLogical(&hosts, &b.board, (APTR)second_boundary) == boundary);
+            CHECK(!boardPhysicalToLogical(&hosts, &a.board, (APTR)second_boundary));
+            CHECK(!boardPhysicalToLogical(&hosts, &b.board, (APTR)first_boundary));
+        }
+
+        CHECK(boardLogicalToPhysical(&hosts, &b.board, ptr + bytes - 1) == (APTR)(bus + bytes - 1));
+        CHECK(boardPhysicalToLogical(&hosts, &b.board, (APTR)(bus + bytes - 1)) == ptr + bytes - 1);
+        CHECK(!boardLogicalToPhysical(&hosts, &b.board, ptr + bytes));
+        CHECK(!boardPhysicalToLogical(&hosts, &b.board, (APTR)(bus + bytes)));
+        CHECK(releaseBoardDma(&sys, &hosts, &a.board, ptr, 0));
+        CHECK(!dmaPhysicalAddress(&hosts.shared_dma, (ULONG)ptr, &mapped));
+        CHECK(!dmaVirtualAddress(&hosts.shared_dma, cpu, &mapped));
+        CHECK(!active && !interfaces && !buffer && dmaMemoryIdle(&hosts.shared_dma));
+    }
+
     CHECK(lookups && !supervisor);
     return 0;
 }

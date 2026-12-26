@@ -46,7 +46,8 @@ BOOL dmaVirtualAddress(const struct PciDmaMemory* memory, ULONG physical, ULONG*
     return FALSE;
 }
 #else
-static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* memory, ULONG size)
+static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* memory, ULONG size,
+    DmaSkip skip, const void* context)
 {
     // Exec's free lists are task-owned. Forbid covers this walk and AllocAbs;
     // no interrupt code is permitted to allocate/free system memory.
@@ -77,16 +78,22 @@ static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* mem
                     last = end;
                 }
 
-                first = (first + memory->alignment - 1) & ~((uint64_t)memory->alignment - 1);
+                uint64_t mask = memory->alignment - 1;
+                first = (first + mask) & ~mask;
 
-                if (first < last && size <= last - first) {
-                    result = AllocAbs(size, (APTR)(uintptr_t)first);
-
-                    // AllocAbs changes this free list. Do not follow the old
-                    // chunk after a successful claim, even if it was split.
-                    if (result) {
+                while (first < last && size <= last - first) {
+                    ULONG offset = skip ? skip(context, (ULONG)first, (ULONG)first, size) : 0;
+                    if (!offset) {
+                        result = AllocAbs(size, (APTR)(uintptr_t)first);
                         break;
                     }
+
+                    first = (first + offset + mask) & ~mask;
+                }
+
+                // AllocAbs may have split the chunk. Never follow it again.
+                if (result) {
+                    break;
                 }
             }
 
@@ -102,7 +109,8 @@ static APTR claimMemory(struct ExecBase* SysBase, const struct PciDmaMemory* mem
 }
 #endif
 
-APTR allocateDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory, ULONG size)
+APTR allocateFilteredDma(struct ExecBase* SysBase, struct PciDmaMemory* memory,
+    ULONG size, DmaSkip skip, const void* context)
 {
     if (!SysBase || !memory || !size || memory->alignment < 8 ||
         (memory->alignment & (memory->alignment - 1)) || size > UINT32_MAX - (memory->alignment - 1) ||
@@ -127,8 +135,13 @@ APTR allocateDmaMemory(struct ExecBase* SysBase, struct PciDmaMemory* memory, UL
     ULONG reserved = (size + memory->alignment - 1) & ~(memory->alignment - 1);
 #ifdef __amigaos4__
     APTR address = claimDmaPages(SysBase, memory, reserved, &record->physical);
+
+    if (address && skip && skip(context, (ULONG)address, record->physical, reserved)) {
+        freePciData(SysBase, address, reserved);
+        address = NULL;
+    }
 #else
-    APTR address = claimMemory(SysBase, memory, reserved);
+    APTR address = claimMemory(SysBase, memory, reserved, skip, context);
 #endif
 
     if (!address) {

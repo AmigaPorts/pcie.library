@@ -159,6 +159,12 @@ target_link_options(pcie.library PRIVATE -nostdlib -nostartfiles -Wall -Wextra -
 target_compile_options(pcie.library PUBLIC $<$<COMPILE_LANGUAGE:C>:-O2 -m68040 -fomit-frame-pointer -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror>)
 bin_to_header(pcie.library)
 
+add_executable(classic_dma EXCLUDE_FROM_ALL tests/classic_dma.c)
+add_dependencies(classic_dma pcie)
+target_link_libraries(classic_dma PRIVATE pcie)
+target_compile_options(classic_dma PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
+target_link_options(classic_dma PRIVATE -m68040)
+
 # Set up information for Aminet
 add_project_info(
     "pcie.library for AmigaOS 3.x"

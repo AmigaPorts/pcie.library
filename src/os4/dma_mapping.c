@@ -11,11 +11,7 @@ static BOOL physicalRange(struct ExecIFace* exec, struct MMUIFace* mmu, ULONG pa
     ULONG mask = page_size - 1;
     ULONG first = start & ~mask;
     ULONG last = (start + size - 1) & ~mask;
-    ULONG base = (ULONG)physicalPageAddress(exec, mmu, (APTR)first);
-
-    if (!base || (base & mask) || last - first > UINT32_MAX - base) {
-        return FALSE;
-    }
+    ULONG base = 0;
 
     // Check each page, including partial pages at either end. Checking the
     // endpoints alone would miss a hole in the middle of a DMA transfer.
@@ -26,7 +22,15 @@ static BOOL physicalRange(struct ExecIFace* exec, struct MMUIFace* mmu, ULONG pa
             return FALSE;
         }
 
-        if (page != first && (ULONG)physicalPageAddress(exec, mmu, (APTR)page) != base + (page - first)) {
+        ULONG address = (ULONG)physicalPageAddress(exec, mmu, (APTR)page);
+
+        if (page == first) {
+            if (!address || (address & mask) || last - first > UINT32_MAX - address) {
+                return FALSE;
+            }
+
+            base = address;
+        } else if (address != base + (page - first)) {
             return FALSE;
         }
 

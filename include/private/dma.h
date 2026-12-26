@@ -2,6 +2,7 @@
 #pragma once
 
 #include <exec/types.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct ExecBase;
@@ -26,6 +27,10 @@ struct PciDmaMemory {
     struct PciDmaAllocation* allocations;
 };
 
+// Zero accepts the candidate. Otherwise skip at least this many bytes
+// within the current range. Called under Forbid on Classic.
+typedef ULONG (*DmaSkip)(const void* context, ULONG logical, ULONG physical, ULONG size);
+
 // Task context only. The library semaphore protects this state and its retained
 // ranges for the complete call. Alignment is a power of two, at least Exec's
 // eight-byte allocation quantum, supplied by platform cache discovery. Public
@@ -33,7 +38,13 @@ struct PciDmaMemory {
 // Classic Exec uses public Fast RAM. OS4 uses locked, contiguous shared RAM.
 // Both ends are rounded to alignment; logical and bus starts must both align.
 // Zero-fill before returning. Exec owns RAM; no separate emulator allocator.
-APTR allocateDmaMemory(struct ExecBase* exec_base, struct PciDmaMemory* memory, ULONG size);
+APTR allocateFilteredDma(struct ExecBase* exec_base, struct PciDmaMemory* memory,
+    ULONG size, DmaSkip skip, const void* context);
+
+static inline APTR allocateDmaMemory(struct ExecBase* exec_base, struct PciDmaMemory* memory, ULONG size)
+{
+    return allocateFilteredDma(exec_base, memory, size, NULL, NULL);
+}
 
 // Match the exact allocation and original size before releasing it through Exec.
 // Wrong sizes, foreign/interior pointers and repeated releases change nothing.

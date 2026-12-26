@@ -3,29 +3,72 @@
 #include "region.h"
 #ifdef __amigaos4__
 #include "dma_mapping.h"
+#endif
 
-// The shared range describes the first bridge's bus address only. The
-// public translation vectors must also be able to represent every other one.
-static BOOL reachableByAll(const struct PciHosts* hosts, APTR address, ULONG size)
+// Compute the distance to the first byte past an overlapping BAR.
+// A BAR extending beyond the 32-bit address space excludes the remainder.
+static ULONG skipBar(ULONG start, ULONG size, uint64_t base, uint64_t length)
 {
-    ULONG physical;
-
-    if (!hosts->first || !dmaPhysicalAddress(&hosts->shared_dma, (ULONG)address, &physical)) {
-        return FALSE;
+    if (base > start + (size - 1) || (base <= start && start - base >= length)) {
+        return 0;
     }
 
-    for (const struct PciHost* host = hosts->first->next; host; host = host->next) {
+    if (length - 1 > UINT32_MAX - base) {
+        return UINT32_MAX;
+    }
+
+    return (ULONG)(base + length - start);
+}
+
+// Both address lookups prefer BARs to RAM. Check the entire buffer, since
+// a smaller BAR inside it leaves both endpoint translations unchanged.
+static ULONG skipConflicts(const void* context, ULONG logical, ULONG physical, ULONG size)
+{
+    const struct PciHosts* hosts = context;
+
+    for (const struct PciHost* host = hosts->first; host; host = host->next) {
         uint64_t bus;
 
         if (!dmaToBus(host->dma.ranges, host->dma.count, physical, size, &bus) ||
-            !bus || (bus & (host->dma.alignment - 1)) || bus > UINT32_MAX - (size - 1)) {
-            return FALSE;
+            (bus & (host->dma.alignment - 1)) || bus > UINT32_MAX - (size - 1)) {
+            return UINT32_MAX;
+        }
+
+        if (!bus) {
+            return host->dma.alignment;
+        }
+
+        for (const struct PciDevice* device = hosts->catalog.first; device; device = device->next) {
+            if (device->config != &host->config || !device->resources_prepared) {
+                continue;
+            }
+
+            if (device->resources.count != 2 && device->resources.count != 6) {
+                return UINT32_MAX;
+            }
+
+            for (unsigned i = 0; i < device->resources.count; ++i) {
+                const struct PciBar* bar = device->resources.bars + i;
+                ULONG mapping = device->mappings.bars[i];
+
+                if (!mapping || !bar->size) {
+                    continue;
+                }
+
+                ULONG offset = skipBar(logical, size, mapping, bar->size);
+                if (!offset) {
+                    offset = skipBar((ULONG)bus, size, bar->address, bar->size);
+                }
+
+                if (offset) {
+                    return offset;
+                }
+            }
         }
     }
 
-    return TRUE;
+    return 0;
 }
-#endif
 
 APTR allocateBoardDma(struct ExecBase* exec_base, struct PciHosts* hosts,
     const struct pci_dev* board, ULONG size, ULONG flags)
@@ -33,20 +76,11 @@ APTR allocateBoardDma(struct ExecBase* exec_base, struct PciHosts* hosts,
     (void)board;
     (void)flags;
 
-    if (!hosts) {
+    if (!hosts || !hosts->first) {
         return NULL;
     }
 
-    APTR address = allocateDmaMemory(exec_base, &hosts->shared_dma, size);
-
-#ifdef __amigaos4__
-    if (address && !reachableByAll(hosts, address, size)) {
-        releaseDmaMemory(exec_base, &hosts->shared_dma, address, size);
-        return NULL;
-    }
-#endif
-
-    return address;
+    return allocateFilteredDma(exec_base, &hosts->shared_dma, size, skipConflicts, hosts);
 }
 
 BOOL releaseBoardDma(struct ExecBase* exec_base, struct PciHosts* hosts,
