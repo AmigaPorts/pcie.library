@@ -5,6 +5,7 @@
 
 static ULONG registers[1024];
 static unsigned writes;
+static BOOL probe_xhci;
 static enum PciAddressResult zero;
 static ULONG change_on_map;
 static BOOL conflict, firmware;
@@ -81,8 +82,14 @@ BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, uns
     (void)config;
     ++writes;
 
-    // The AHCI fixture permits only I/O decode changes and two I/O
-    // BAR probes. All other tests require zero configuration writes.
+    // Only the four slots following the assigned 64-bit MBAR need
+    // sizing on the inactive xHCI function. None is implemented.
+    if (probe_xhci && !device && registers[0] == 0xa12f8086) {
+        return !(registers[1] & 7) && width == 4 && writes <= 8 &&
+            offset == 0x18 + 4 * ((writes - 1) / 2) && value == (writes & 1 ? UINT32_MAX : 0);
+    }
+
+    // The AHCI fixture permits only I/O decode changes and two I/O BAR probes.
     if (device || registers[0] != 0xa1028086) {
         return FALSE;
     }
@@ -373,6 +380,42 @@ static BOOL checkPchXhci(unsigned scenario)
         bar->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000);
 }
 
+static BOOL checkInactiveXhci(BOOL high)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0xa12f, .class_code = 0x0c0330}
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x0c033000, 0x11);
+    registers[0] = 0xa12f8086;
+    registers[1] &= ~7U;
+    registers[4] = high ? 4 : 0xc0000004;
+    registers[5] = high ? 1 : 0;
+    registers[12] = 0;
+    registers[0x100 / 4] = 0;
+
+    if (!prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board) ||
+        device.resources_prepared || writes) {
+        return FALSE;
+    }
+
+    probe_xhci = TRUE;
+    BOOL ready = prepareAssignedDevice(&config, &catalog, &catalog, &device.board);
+    probe_xhci = FALSE;
+
+    const struct PciBar* bar = &device.resources.bars[0];
+    BOOL valid = ready && device.resources_prepared && writes == 8 && !device.resources.resizable &&
+        device.board.base_address[0] == 0xfa000000 && bar->size == 0x10000 &&
+        bar->mask == UINT64_C(0xffffffffffff0004) &&
+        bar->address == (high ? UINT64_C(0x100000000) : 0xc0000000);
+
+    writes = 0;
+    return valid;
+}
+
 // Synthetic assignments aligned for every valid MSS and ASSEL value.
 static void setupPchSata(ULONG control, ULONG command)
 {
@@ -527,6 +570,10 @@ int main(void)
         if (!checkPchXhci(scenario)) {
             return 50 + scenario;
         }
+    }
+
+    if (!checkInactiveXhci(FALSE) || !checkInactiveXhci(TRUE)) {
+        return 130;
     }
 
     for (unsigned control = 0; control < 32; ++control) {

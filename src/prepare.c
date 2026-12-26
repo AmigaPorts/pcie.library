@@ -1,11 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
-// Intel 100 Series/C230 PCH-H, 332691-001EN section 18.1.11.
-// The xHCI MBAR implements address bits 63:16. A sizing write can
-// set BAR write status in USBLEGCTLSTS before the USB driver takes over.
-#define PCH_XHCI_SIZE 0x10000U
-
 static BOOL hasPchXhciBar(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
 {
     const struct PciFunction* function = &device->info.function;
@@ -24,6 +19,20 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return FALSE;
     }
 
+    // A sizing write can set BAR write status in USBLEGCTLSTS before
+    // driver handoff. Keep both halves of an assigned MBAR untouched
+    // even when other slots still need probing.
+    const ULONG* bars = snapshot->bars;
+    if (hasPchXhciBar(device, snapshot) && ((bars[0] & ~15U) || bars[1])) {
+        snapshot->pch_xhci = TRUE;
+        snapshot->memory_probes &= ~1U;
+        if (!snapshot->memory_probes && !snapshot->rom) {
+            snapshot->probe_decode &= ~2U;
+        }
+
+        return TRUE;
+    }
+
     // Restrict the PCH-H layout to the integrated AHCI function with
     // assigned memory BARs. Leave placement and other controllers alone.
     if (function->vendor_id != 0x8086 || function->device_id != 0xa102 ||
@@ -32,7 +41,6 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return TRUE;
     }
 
-    const ULONG* bars = snapshot->bars;
     for (unsigned i = 0; i < 6; ++i) {
         if (snapshot->shifts[i] || !bars[i]) {
             return TRUE;
@@ -284,11 +292,18 @@ static BOOL checkAssignedBases(const struct PciCatalog* catalog, const struct Pc
         struct PciBar* bar = &bounds->bars[i];
         ULONG low = snapshot->bars[i];
         unsigned shift = snapshot->shifts[i];
-        ULONG mask = snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, i) : 0;
+        uint64_t mask = fixedBarMask(snapshot, i);
 
         if (mask) {
-            if (!decodeBar(low, 0, mask, 0, bar)) {
+            BOOL wide = (low & 7) == 4;
+            ULONG high = wide ? snapshot->bars[i + 1] : 0;
+
+            if (!decodeBar(low, high, (ULONG)mask, mask >> 32, bar)) {
                 return FALSE;
+            }
+
+            if (wide) {
+                ++i;
             }
 
             continue;
@@ -362,13 +377,13 @@ static BOOL mayPlaceBars(const struct PciCatalog* catalog, const struct PciConfi
 // remaining probes would be inaccessible zero slots or a disabled ROM.
 // Leave mixed functions to the catalog's normal two sizing passes.
 static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* catalog,
-    const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources,
-    unsigned probes)
+    const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources)
 {
     if (snapshot->probe_decode != 2 || (snapshot->rom & 0x7ff)) {
         return TRUE;
     }
 
+    unsigned probes = snapshot->memory_probes;
     if (probes) {
         if (!canSkipZeroBars(device, snapshot->count) || probes != zeroBarSlots(resources)) {
             return TRUE;
@@ -494,15 +509,8 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    // Keep the normal checks for zero slots and MSI-X. If another slot
-    // needs probing, leave the original sizing plan intact.
-    BOOL fixed = hasPchXhciBar(device, &snapshot) && resources.bars[0].address &&
-        !snapshot.rom && !resources.resizable && (command & 7);
-
-    if (fixed || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
-        unsigned probes = fixed ? snapshot.memory_probes & ~1U : snapshot.memory_probes;
-
-        if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources, probes)) {
+    if (snapshot.pch_xhci || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
+        if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
             return FALSE;
         }
     }
@@ -510,14 +518,6 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     // No sizing writes means no need to interrupt decoding or forwarding.
     // Revalidate the live sizes and assignments after address translation.
     if (!snapshot.probe_decode) {
-        if (fixed) {
-            ULONG mask = ~(PCH_XHCI_SIZE - 1) | 4;
-
-            return decodeBar(snapshot.bars[0], snapshot.bars[1], mask, UINT32_MAX, &resources.bars[0]) &&
-                checkCatalogAssignments(catalog, device, &resources) &&
-                prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
-        }
-
         return probeSavedBars(NULL, &snapshot, &resources) &&
             prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
     }

@@ -262,6 +262,7 @@ BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, st
     snapshot->memory_probes = 0;
     snapshot->skip_rom = FALSE;
     snapshot->sata_layout = 0;
+    snapshot->pch_xhci = FALSE;
     unsigned memory = 0;
 
     for (unsigned i = 0; i < count; ++i) {
@@ -371,8 +372,9 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
             return FALSE;
         }
 
-        ULONG high = wide ? saved[i + 1] : 0, high_mask = 0;
-        ULONG low_mask = snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, i) : 0;
+        uint64_t fixed = fixedBarMask(snapshot, i);
+        ULONG high = wide ? saved[i + 1] : 0;
+        ULONG low_mask = (ULONG)fixed, high_mask = fixed >> 32;
 
         if (snapshot->shifts[i]) {
             // Preserve the hardware attributes and the complete 64-bit
