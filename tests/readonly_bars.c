@@ -131,9 +131,9 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
     (void)tree;
     (void)host;
 
-    if (registers[0] == 0xa1028086 && base && size) {
+    if (registers[0] == 0xa1028086 && size && (base || space == PCI_IO)) {
         mapped = TRUE;
-        *address = (ULONG)base;
+        *address = base ? (ULONG)base : 0xf0000000;
         return PCI_ADDRESS_MAPPED;
     }
 
@@ -374,6 +374,26 @@ static BOOL checkPchXhci(unsigned scenario)
 }
 
 // Synthetic assignments aligned for every valid MSS and ASSEL value.
+static void setupPchSata(ULONG control, ULONG command)
+{
+    setup(0x01060100, 0);
+    registers[0] = 0xa1028086;
+    registers[1] = command;
+    registers[4] = 0x81000000;
+    registers[5] = 0x81200000;
+    registers[6] = 0x5041;
+    registers[7] = 0x5049;
+    registers[8] = 0x5021;
+    registers[9] = 0x81400000;
+    registers[12] = 0;
+    registers[0x9c / 4] = control;
+
+    writes = 0;
+    change_after = 0;
+    mapped = FALSE;
+    layout_reads = 0;
+}
+
 static BOOL checkPchSata(ULONG control, unsigned change)
 {
     static const ULONG table_sizes[] = {32768, 16384, 8192};
@@ -385,24 +405,10 @@ static BOOL checkPchSata(ULONG control, unsigned change)
         .info.command = 7
     };
     struct PciCatalog catalog = {&device, &device, 1};
-
-    setup(0x01060100, 0);
-    registers[0] = 0xa1028086;
-    registers[1] = 7;
-    registers[4] = 0x81000000;
-    registers[5] = 0x81200000;
-    registers[6] = 0x5041;
-    registers[7] = 0x5049;
-    registers[8] = 0x5021;
-    registers[9] = 0x81400000;
-    registers[12] = 0;
-    registers[0x9c / 4] = control;
     unsigned change_command = command_change_after;
 
-    writes = 0;
+    setupPchSata(control, 7);
     change_after = change;
-    mapped = FALSE;
-    layout_reads = 0;
 
     BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
     unsigned table = (control >> 3) & 3;
@@ -457,6 +463,42 @@ static BOOL checkPchSata(ULONG control, unsigned change)
         device.board.base_size[1] == 0xffffff00 && device.board.base_size[2] == 0xfff9 &&
         device.board.base_size[3] == 0xfffd && device.board.base_size[4] == 0xffe1 &&
         device.resources.bars[5].size == abar_sizes[abar];
+}
+
+static BOOL checkDisabledSataPorts(unsigned unassigned)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0xa102, .class_code = 0x010601},
+        .info.command = 6
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+    const ULONG masks[] = {0xfff9, 0xfffd, 0xffe1};
+    ULONG ports[3];
+
+    setupPchSata(0x10, 6);
+    for (unsigned i = 0; i < 3; ++i) {
+        if (unassigned & (1U << i)) {
+            registers[6 + i] = 1;
+        }
+
+        ports[i] = registers[6 + i];
+    }
+
+    if (!prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board) || writes ||
+        !prepareAssignedDevice(&config, &catalog, &catalog, &device.board) ||
+        !device.resources_prepared || writes != 4 || registers[1] != 6) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < 3; ++i) {
+        if (registers[6 + i] != ports[i] || device.board.base_size[2 + i] != masks[i]) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
 }
 
 int main(void)
@@ -514,6 +556,12 @@ int main(void)
         command_change_after = step;
         if (!checkPchSata(0x10, 0)) {
             return 116 + step;
+        }
+    }
+
+    for (unsigned unassigned = 1; unassigned < 8; ++unassigned) {
+        if (!checkDisabledSataPorts(unassigned)) {
+            return 122 + unassigned;
         }
     }
 

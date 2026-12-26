@@ -25,7 +25,7 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
     }
 
     // Restrict the PCH-H layout to the integrated AHCI function with
-    // all six BARs assigned. Leave placement and other controllers alone.
+    // assigned memory BARs. Leave placement and other controllers alone.
     if (function->vendor_id != 0x8086 || function->device_id != 0xa102 ||
         function->class_code != 0x010601 || (slot >> 8) != device->config->first_bus ||
         snapshot->count != 6 || snapshot->rom) {
@@ -40,8 +40,13 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
     }
 
     if (((bars[0] | bars[1] | bars[5]) & 15) ||
-        (bars[2] & 3) != 1 || bars[2] == 1 || (bars[3] & 3) != 1 || bars[3] == 1 ||
-        (bars[4] & 0xffff001f) != 1 || bars[4] == 1) {
+        (bars[2] & 3) != 1 || (bars[3] & 3) != 1 || (bars[4] & 0xffff001f) != 1) {
+        return TRUE;
+    }
+
+    // With I/O decoding off, a zero port base does not require disabling
+    // memory decoding. BAR2 and BAR3 still need their own sizing probes.
+    if ((device->info.command & 1) && (bars[2] == 1 || bars[3] == 1 || bars[4] == 1)) {
         return TRUE;
     }
 
