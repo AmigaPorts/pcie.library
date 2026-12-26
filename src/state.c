@@ -65,7 +65,7 @@ static struct PciHost* deviceHost(struct PciHosts* hosts, const struct PciDevice
 // is mappable before disturbing the device to measure such a BAR.
 static BOOL planZeroBars(struct PciState* state, struct PciDevice* device, const struct PciResources* bounds)
 {
-    if (bounds->count != 6 || !(device->info.command & 7)) {
+    if (!canSkipZeroBars(device, bounds->count)) {
         return TRUE;
     }
 

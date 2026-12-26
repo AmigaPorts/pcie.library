@@ -262,12 +262,12 @@ static BOOL mayPlaceBars(const struct PciCatalog* catalog, const struct PciConfi
 static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* catalog,
     const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources)
 {
-    if (snapshot->probe_decode != 2 || !(device->info.command & 7) || (snapshot->rom & 0x7ff)) {
+    if (snapshot->probe_decode != 2 || (snapshot->rom & 0x7ff)) {
         return TRUE;
     }
 
     if (snapshot->memory_probes) {
-        if (snapshot->count != 6 || snapshot->memory_probes != zeroBarSlots(resources)) {
+        if (!canSkipZeroBars(device, snapshot->count) || snapshot->memory_probes != zeroBarSlots(resources)) {
             return TRUE;
         }
 
@@ -291,7 +291,7 @@ static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* c
         }
     }
 
-    if (snapshot->rom && mayPlaceBars(catalog, device->config)) {
+    if (snapshot->rom && (!(device->info.command & 7) || mayPlaceBars(catalog, device->config))) {
         return TRUE;
     }
 
@@ -345,14 +345,21 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         return FALSE;
     }
 
+    // Validate the route even if all the bridge's remaining slots can
+    // be left untouched and no downstream request check will follow.
+    if (snapshot.count == 2 && snapshot.probe_decode &&
+        !validBridgeBuses(config, slot, snapshot.forwarding.registers[0])) {
+        return FALSE;
+    }
+
     // The catalog checked address zero before probing any host. Apply
     // its exclusions only after verifying every pending BAR again.
-    if (allow_probe && !device->resources_prepared && device->resources.count && (command & 7)) {
-        if (snapshot.count == 6) {
+    if (allow_probe && !device->resources_prepared && device->resources.count) {
+        if (canSkipZeroBars(device, snapshot.count)) {
             snapshot.memory_probes &= ~device->resources.skip_zero;
         }
 
-        if (snapshot.rom && !(snapshot.rom & 0x7ff) && !mayPlaceBars(catalog, config)) {
+        if ((command & 7) && snapshot.rom && !(snapshot.rom & 0x7ff) && !mayPlaceBars(catalog, config)) {
             snapshot.skip_rom = TRUE;
         }
 
@@ -384,7 +391,8 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if (!allow_probe && !planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
+    if ((!allow_probe || (snapshot.count == 2 && !device->resources.count)) &&
+        !planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
         return FALSE;
     }
 
@@ -393,31 +401,6 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     if (!snapshot.probe_decode) {
         return probeSavedBars(NULL, &snapshot, &resources) &&
             prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
-    }
-
-    if (snapshot.count == 2) {
-        if (!validBridgeBuses(config, slot, snapshot.forwarding.registers[0])) {
-            return FALSE;
-        }
-
-        // A zero BAR can still implement 32-bit memory. If even its first
-        // byte lies outside the host windows, no size can make it mappable.
-        // Only endpoints receive new placements, so leave forwarding live.
-        if (bridge_class == 0x0604 && !snapshot.rom && !snapshot.bars[0] && !snapshot.bars[1] &&
-            !snapshot.shifts[0] && !snapshot.shifts[1]) {
-            ULONG logical;
-            enum PciAddressResult result = lookupPciAddress(tree_base, bridge, PCI_MEMORY32, 0, 1, &logical);
-
-            if (result == PCI_ADDRESS_INVALID) {
-                return FALSE;
-            }
-
-            if (result == PCI_ADDRESS_OUTSIDE_WINDOW) {
-                const struct PciResources empty = {.count = 2};
-
-                return prepareUnprobedResources(tree_base, bridge, device, &snapshot, &empty);
-            }
-        }
     }
 
     ULONG disabled = command & ~(ULONG)snapshot.probe_decode, observed;

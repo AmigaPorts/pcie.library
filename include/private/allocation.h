@@ -47,6 +47,14 @@ static inline BOOL boundRequiredBars(const struct PciDevice* device, const struc
         (function->class_code != 0x010601 || checkSataBar(device->config, function->device, bounds, FALSE));
 }
 
+// Only inactive endpoints can receive new placements. A PCI-to-PCI
+// bridge keeps its own BARs in place even with forwarding disabled.
+static inline BOOL canSkipZeroBars(const struct PciDevice* device, unsigned count)
+{
+    return (count == 6 && (device->info.command & 7)) ||
+        (count == 2 && (device->info.function.class_code >> 8) == 0x0604);
+}
+
 // Only the low slot of an unsized memory BAR can be excluded this
 // way. A zero high dword is part of the preceding 64-bit resource.
 static inline unsigned zeroBarSlots(const struct PciResources* bounds)
