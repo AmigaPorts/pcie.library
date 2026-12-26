@@ -178,6 +178,16 @@ static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const
             if (layout != saved->sata_layout) {
                 return FALSE;
             }
+
+            // Do not overwrite a command change made during the layout
+            // check, particularly a change to bus mastering.
+            if (!readConfig(config, slot, 4, 2, &observed)) {
+                continue;
+            }
+
+            if (observed != function->command) {
+                return FALSE;
+            }
         }
 
         if (command == function->command) {

@@ -9,6 +9,7 @@ static enum PciAddressResult zero;
 static ULONG change_on_map;
 static BOOL conflict, firmware;
 static unsigned change_after;
+static unsigned command_change_after;
 
 enum RestoreFault {
     NO_FAULT,
@@ -31,6 +32,14 @@ BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsi
 
     if (device || offset >= sizeof(registers) || (offset & (width - 1))) {
         return FALSE;
+    }
+
+    // A successful layout read can coincide with I/O being re-enabled
+    // before a mask write or mastering being cleared before recovery.
+    if (offset == 0x9c && command_change_after && writes == command_change_after &&
+        (writes != 5 || mapped)) {
+        registers[1] ^= mapped ? 4 : 1;
+        command_change_after = 0;
     }
 
     // Fail the selector read during command recovery. Another owner
@@ -388,6 +397,8 @@ static BOOL checkPchSata(ULONG control, unsigned change)
     registers[9] = 0x81400000;
     registers[12] = 0;
     registers[0x9c / 4] = control;
+    unsigned change_command = command_change_after;
+
     writes = 0;
     change_after = change;
     mapped = FALSE;
@@ -415,6 +426,11 @@ static BOOL checkPchSata(ULONG control, unsigned change)
     ready = prepareAssignedDevice(&config, &catalog, &catalog, &device.board);
     if (registers[6] != 0x5041 || registers[7] != 0x5049) {
         return FALSE;
+    }
+
+    if (change_command) {
+        return !command_change_after && !ready && !device.resources_prepared &&
+            writes == change_command && registers[1] == (change_command == 5 ? 2u : 7u);
     }
 
     if (restore_fault != NO_FAULT) {
@@ -490,6 +506,14 @@ int main(void)
     for (restore_fault = READ_ONCE; restore_fault <= ABSENT; ++restore_fault) {
         if (!checkPchSata(0x10, 0)) {
             return 109 + restore_fault;
+        }
+    }
+
+    restore_fault = NO_FAULT;
+    for (unsigned step = 1; step <= 5; step += 2) {
+        command_change_after = step;
+        if (!checkPchSata(0x10, 0)) {
+            return 116 + step;
         }
     }
 

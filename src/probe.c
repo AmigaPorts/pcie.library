@@ -152,9 +152,20 @@ static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapsho
         }
     }
 
-    return probeRequestsIdle(function) && sameProbeClass(function) &&
-        sameOtherBars(function, snapshot, offset, wide) && sameTarget(function, offset, low, high, wide) &&
-        sameSataLayout(function->config, function->device, snapshot->sata_layout);
+    if (!probeRequestsIdle(function) || !sameProbeClass(function) ||
+        !sameOtherBars(function, snapshot, offset, wide) || !sameTarget(function, offset, low, high, wide)) {
+        return FALSE;
+    }
+
+    if (!snapshot->sata_layout) {
+        return TRUE;
+    }
+
+    // I/O decoding must still be off after the extra SATAGC read.
+    ULONG command;
+
+    return sameSataLayout(function->config, function->device, snapshot->sata_layout) &&
+        readConfig(function->config, function->device, 4, 2, &command) && command == function->command;
 }
 
 static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,
