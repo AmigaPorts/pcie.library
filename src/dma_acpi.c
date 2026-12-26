@@ -95,15 +95,21 @@ static BOOL identifier(APTR DeviceTreeBase, APTR key, const char* name, const ch
 // Without an IOMMU backend, refuse remapping descriptions instead of treating
 // their RAM as identity DMA. Validate the complete table snapshot first so a
 // missing/error table cannot be mistaken for the absence of remapping hardware.
-static BOOL directDma(APTR DeviceTreeBase, APTR acpi)
+static BOOL directDma(APTR DeviceTreeBase, APTR root, APTR acpi)
 {
-    APTR tables = dtFindCompatible(DeviceTreeBase, acpi, NULL, "acpi,tables");
+    APTR tables = dtFindCompatible(DeviceTreeBase, root, NULL, "acpi,tables");
     ULONG count;
+
+    // A device-tree-only host has no ACPI inventory. A detached set or
+    // table still needs its namespace before direct DMA can be allowed.
+    if (!acpi) {
+        return !tables && !dtFindCompatible(DeviceTreeBase, root, NULL, "acpi,table");
+    }
 
     // The PC exports one table set directly under the namespace. Never
     // let sibling order decide which set describes DMA remapping.
     if (!tables || DT_GetParent(tables) != acpi ||
-        dtFindCompatible(DeviceTreeBase, acpi, tables, "acpi,tables") ||
+        dtFindCompatible(DeviceTreeBase, root, tables, "acpi,tables") ||
         !integer(DeviceTreeBase, tables, "acpi,table-count", 4, &count) || !count) {
         return FALSE;
     }
@@ -111,9 +117,9 @@ static BOOL directDma(APTR DeviceTreeBase, APTR acpi)
     APTR key = NULL;
     ULONG found = 0, seen = 0;
 
-    // Include records outside the selected set in the walk so a
-    // misplaced table cannot look like an absent one.
-    while ((key = dtFindCompatible(DeviceTreeBase, acpi, key, "acpi,table"))) {
+    // Walk from the root so a table outside the namespace cannot look
+    // like an absent one, regardless of the order of the root's children.
+    while ((key = dtFindCompatible(DeviceTreeBase, root, key, "acpi,table"))) {
         ULONG index;
 
         if (DT_GetParent(key) != tables || found == count ||
@@ -322,7 +328,11 @@ BOOL checkDirectDma(APTR DeviceTreeBase, APTR bridge, APTR* namespace_key)
     APTR acpi = dtFindCompatible(DeviceTreeBase, root, NULL, "emu68,acpi-namespace");
 
     if (acpi && (DT_GetParent(acpi) != root ||
-        dtFindCompatible(DeviceTreeBase, root, acpi, "emu68,acpi-namespace") || !directDma(DeviceTreeBase, acpi))) {
+        dtFindCompatible(DeviceTreeBase, root, acpi, "emu68,acpi-namespace"))) {
+        return FALSE;
+    }
+
+    if (!directDma(DeviceTreeBase, root, acpi)) {
         return FALSE;
     }
 
