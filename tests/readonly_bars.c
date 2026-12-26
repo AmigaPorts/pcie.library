@@ -10,12 +10,53 @@ static ULONG change_on_map;
 static BOOL conflict, firmware;
 static unsigned change_after;
 
+enum RestoreFault {
+    NO_FAULT,
+    READ_ONCE,
+    READ_TWICE,
+    MOVED_BAR,
+    CHANGED_LAYOUT,
+    CHANGED_COMMAND,
+    MISMATCH,
+    ABSENT
+};
+
+static enum RestoreFault restore_fault;
+static unsigned layout_reads;
+static BOOL mapped;
+
 BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG* value)
 {
     (void)config;
 
     if (device || offset >= sizeof(registers) || (offset & (width - 1))) {
         return FALSE;
+    }
+
+    // Fail the selector read during command recovery. Another owner
+    // may change the function before the next attempt.
+    if (mapped && offset == 0x9c && restore_fault != NO_FAULT) {
+        ++layout_reads;
+        if (layout_reads == 1) {
+            if (restore_fault == MISMATCH || restore_fault == ABSENT) {
+                *value = restore_fault == ABSENT ? UINT32_MAX : registers[0x9c / 4] ^ 1;
+                return TRUE;
+            }
+
+            if (restore_fault == MOVED_BAR) {
+                registers[4] ^= 0x100000;
+            } else if (restore_fault == CHANGED_LAYOUT) {
+                registers[0x9c / 4] ^= 1;
+            } else if (restore_fault == CHANGED_COMMAND) {
+                registers[1] ^= 4;
+            }
+
+            return FALSE;
+        }
+
+        if (restore_fault == READ_TWICE) {
+            return FALSE;
+        }
     }
 
     *value = registers[offset / 4] >> (8 * (offset & 3));
@@ -82,6 +123,7 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
     (void)host;
 
     if (registers[0] == 0xa1028086 && base && size) {
+        mapped = TRUE;
         *address = (ULONG)base;
         return PCI_ADDRESS_MAPPED;
     }
@@ -348,6 +390,8 @@ static BOOL checkPchSata(ULONG control, unsigned change)
     registers[0x9c / 4] = control;
     writes = 0;
     change_after = change;
+    mapped = FALSE;
+    layout_reads = 0;
 
     BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
     unsigned table = (control >> 3) & 3;
@@ -371,6 +415,19 @@ static BOOL checkPchSata(ULONG control, unsigned change)
     ready = prepareAssignedDevice(&config, &catalog, &catalog, &device.board);
     if (registers[6] != 0x5041 || registers[7] != 0x5049) {
         return FALSE;
+    }
+
+    if (restore_fault != NO_FAULT) {
+        BOOL restore = restore_fault == READ_ONCE;
+        BOOL reread = restore || restore_fault == READ_TWICE || restore_fault == CHANGED_LAYOUT;
+        ULONG command = restore_fault == CHANGED_COMMAND ? 2 : 6;
+
+        if (restore) {
+            command |= 1;
+        }
+
+        return !ready && !device.resources_prepared && mapped && registers[1] == command &&
+            writes == (restore ? 6u : 5u) && layout_reads == (reread ? 2u : 1u);
     }
 
     if (change) {
@@ -427,6 +484,12 @@ int main(void)
     for (unsigned change = 1; change <= 7; ++change) {
         if (!checkPchSata(0x10, change)) {
             return 102 + change;
+        }
+    }
+
+    for (restore_fault = READ_ONCE; restore_fault <= ABSENT; ++restore_fault) {
+        if (!checkPchSata(0x10, 0)) {
+            return 109 + restore_fault;
         }
     }
 

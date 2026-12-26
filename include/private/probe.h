@@ -89,16 +89,31 @@ struct PciBarSnapshot {
     UBYTE sata_layout;
 };
 
-// SATAGC bits 4:0 can all be zero. Keep a separate validity bit and
-// check the operating mode along with both size fields on every read.
-#define PCH_SATA_VALID 0x80
-
-static inline BOOL sameSataLayout(const struct PciConfig* config, ULONG device, UBYTE layout)
+// Only a transport failure can be retried during recovery. A successful
+// read outside AHCI mode or with a reserved MSS or ASSEL yields no layout.
+static inline BOOL readSataLayout(const struct PciConfig* config, ULONG device, UBYTE* layout)
 {
     ULONG value;
 
-    return !layout || (readConfig(config, device, 0x9c, 4, &value) &&
-        (value & 0x1001f) == (layout & 31));
+    if (!readConfig(config, device, 0x9c, 4, &value)) {
+        return FALSE;
+    }
+
+    // Both SATAGC size selectors can be zero. Mark valid pairs separately.
+    if ((value & 0x10000) || (value & 0x18) == 0x18 || (value & 7) == 7) {
+        *layout = 0;
+    } else {
+        *layout = 0x80 | (value & 31);
+    }
+
+    return TRUE;
+}
+
+static inline BOOL sameSataLayout(const struct PciConfig* config, ULONG device, UBYTE layout)
+{
+    UBYTE current;
+
+    return !layout || (readSataLayout(config, device, &current) && current == layout);
 }
 
 ULONG pchSataMask(UBYTE layout, unsigned index);

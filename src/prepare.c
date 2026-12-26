@@ -45,14 +45,11 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return TRUE;
     }
 
-    // SATAGC.SMS must still select AHCI. MSS=3 and ASSEL=7 are reserved.
-    ULONG control;
-    if (!checkCatalogFunction(device) || !readConfig(device->config, slot, 0x9c, 4, &control) ||
-        (control & 0x10000) || (control & 0x18) == 0x18 || (control & 7) == 7) {
+    if (!checkCatalogFunction(device) || !readSataLayout(device->config, slot, &snapshot->sata_layout) ||
+        !snapshot->sata_layout) {
         return FALSE;
     }
 
-    snapshot->sata_layout = PCH_SATA_VALID | (control & 31);
     snapshot->memory_probes = 0;
     snapshot->probe_decode = 1;
     return TRUE;
@@ -167,9 +164,20 @@ static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const
 
         // A BAR checked earlier can change while a later BAR is sized or
         // mapped. Never re-enable decoding over a different assignment.
-        if (observed != function->command || !sameAssignments(saved, &current) ||
-            !sameSataLayout(config, slot, saved->sata_layout)) {
+        if (observed != function->command || !sameAssignments(saved, &current)) {
             return FALSE;
+        }
+
+        if (saved->sata_layout) {
+            UBYTE layout;
+
+            if (!readSataLayout(config, slot, &layout)) {
+                continue;
+            }
+
+            if (layout != saved->sata_layout) {
+                return FALSE;
+            }
         }
 
         if (command == function->command) {
