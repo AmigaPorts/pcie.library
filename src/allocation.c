@@ -423,38 +423,48 @@ static BOOL checkBridges(const struct PciCatalog* catalog, const struct PciDevic
     return TRUE;
 }
 
+static BOOL sameReservedBars(const struct PciDevice* d, const struct Assignment* assignments)
+{
+    const struct PciResources* resources = &d->resources;
+    ULONG offset = resources->count == 2 ? 0x38 : 0x30;
+    ULONG rom = resources->disabled_rom ? resources->disabled_rom : (ULONG)resources->rom.config;
+    ULONG observed;
+
+    for (unsigned i = 0; i < resources->count; ++i) {
+        uint64_t value = resources->bars[i].config;
+
+        for (const struct Assignment* a = assignments; a; a = a->next) {
+            if (a->device == d && a->index == i) {
+                value = a->current;
+                break;
+            }
+        }
+
+        if (!matchesAddress(d, i, value)) {
+            return FALSE;
+        }
+
+        if ((value & 7) == 4) {
+            ++i;
+        }
+    }
+
+    return (resources->count != 2 || sameBridge(d)) &&
+        readConfig(d->config, d->info.function.device, offset, 4, &observed) && observed == rom;
+}
+
 // An enabled controller can move onto a proposed address while another
 // board is being sized. Check the reservations as well as the targets.
 static BOOL sameReservations(const struct PciCatalog* catalog, const struct Assignment* assignments)
 {
     for (const struct PciDevice* d = catalog->first; d; d = d->next) {
-        const struct PciResources* resources = &d->resources;
-        ULONG offset = resources->count == 2 ? 0x38 : 0x30;
-        ULONG rom = resources->disabled_rom ? resources->disabled_rom : (ULONG)resources->rom.config;
-        ULONG observed;
-
-        for (unsigned i = 0; i < resources->count; ++i) {
-            uint64_t value = resources->bars[i].config;
-
-            for (const struct Assignment* a = assignments; a; a = a->next) {
-                if (a->device == d && a->index == i) {
-                    value = a->current;
-                    break;
-                }
-            }
-
-            if (!matchesAddress(d, i, value)) {
-                return FALSE;
-            }
-
-            if ((value & 7) == 4) {
-                ++i;
-            }
+        if (!sameReservedBars(d, assignments) || !sameFunction(d)) {
+            return FALSE;
         }
 
-        if ((resources->count == 2 && !sameBridge(d)) ||
-            !readConfig(d->config, d->info.function.device, offset, 4, &observed) ||
-            observed != rom || !sameFunction(d)) {
+        // Verify the live assignments again after reading SATAGC. A
+        // placement can still be pending publication in the catalog.
+        if (d->resources.sata_layout && (!sameReservedBars(d, assignments) || !checkCatalogFunction(d))) {
             return FALSE;
         }
     }
@@ -472,6 +482,16 @@ enum AddressResult {
     ADDRESS_REJECTED,
     ADDRESS_WRITTEN
 };
+
+// The target was just read. If the function check also reads SATAGC,
+// confirm the exact intermediate address and command before proceeding.
+static BOOL samePlacement(const struct Assignment* a)
+{
+    const struct PciDevice* d = a->device;
+
+    return sameFunction(d) && (!d->resources.sata_layout ||
+        (matchesAddress(d, a->index, a->current) && checkCatalogFunction(d)));
+}
 
 static enum AddressResult writeAddress(const struct PciCatalog* catalog, struct Assignment* a, uint64_t value)
 {
@@ -493,7 +513,7 @@ static enum AddressResult writeAddress(const struct PciCatalog* catalog, struct 
         }
 
         if (!checkBridges(catalog, d, restoring) ||
-            !matchesAddress(d, a->index, a->current) || !sameFunction(d)) {
+            !matchesAddress(d, a->index, a->current) || !samePlacement(a)) {
             return ADDRESS_FAILED;
         }
 
@@ -513,7 +533,7 @@ static enum AddressResult writeAddress(const struct PciCatalog* catalog, struct 
             return ADDRESS_FAILED;
         }
 
-        if (!sameFunction(d)) {
+        if (!samePlacement(a)) {
             return ADDRESS_FAILED;
         }
     }

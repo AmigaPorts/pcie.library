@@ -534,11 +534,11 @@ static BOOL checkMovedSataBar(unsigned step, unsigned index)
     move_bar = index;
     move_after = step;
 
-    // Leave I/O decode off. Neither a sizing write nor a stale restore
-    // may replace the new assignment, including the current target.
+    // At the last publication check I/O has already been restored.
+    // Never change decoding or replace the new assignment after a move.
     return !prepareAssignedDevice(&config, &catalog, &catalog, &device.board) &&
         !device.resources_prepared && !move_after && writes == step &&
-        registers[1] == 6 && registers[4 + index] == moved;
+        registers[1] == (step == 6 ? 7u : 6u) && registers[4 + index] == moved;
 }
 
 static BOOL checkDisabledSataPorts(unsigned unassigned)
@@ -645,10 +645,13 @@ int main(void)
         }
     }
 
-    for (unsigned step = 1; step <= 5; step += 2) {
+    // Before each mask, during command recovery and just before publication.
+    static const unsigned steps[] = {1, 3, 5, 6};
+
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
         for (unsigned index = 0; index < 6; ++index) {
-            if (!checkMovedSataBar(step, index)) {
-                return 130 + step;
+            if (!checkMovedSataBar(steps[i], index)) {
+                return 130 + steps[i];
             }
         }
     }

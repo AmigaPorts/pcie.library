@@ -83,17 +83,28 @@ static BOOL sameAssignments(const struct PciBarSnapshot* saved, const struct Pci
     return saved->count != 2 || sameForwarding(&saved->forwarding, &current->forwarding);
 }
 
-static BOOL sameConfiguration(const struct PciProbe* function, const struct PciBarSnapshot* saved)
+static BOOL sameHeaderAndBars(const struct PciProbe* function, const struct PciBarSnapshot* saved)
 {
     const struct PciConfig* config = function->config;
     ULONG slot = function->device;
     struct PciBarSnapshot current;
-    ULONG identity, header, command;
+    ULONG identity, header;
 
     return readConfig(config, slot, 0, 4, &identity) && identity == function->identity &&
         readConfig(config, slot, 14, 1, &header) && header == function->header &&
-        snapshotBars(config, slot, header, &current) && sameAssignments(saved, &current) &&
-        sameSataLayout(config, slot, saved->sata_layout) &&
+        snapshotBars(config, slot, header, &current) && sameAssignments(saved, &current);
+}
+
+static BOOL sameConfiguration(const struct PciProbe* function, const struct PciBarSnapshot* saved)
+{
+    const struct PciConfig* config = function->config;
+    ULONG slot = function->device, command;
+
+    // Keep the assignments stable across SATAGC even on the final
+    // publication check, when no subsequent probe will catch a move.
+    return sameHeaderAndBars(function, saved) &&
+        (!saved->sata_layout || (sameSataLayout(config, slot, saved->sata_layout) &&
+            sameHeaderAndBars(function, saved))) &&
         sameProbeClass(function) &&
         readConfig(config, slot, 4, 2, &command) && command == function->command && command != 0xffff;
 }
