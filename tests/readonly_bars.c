@@ -1,0 +1,154 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+// Link with prepare, probe, capability, msi, resource, board, mapping,
+// device and find using function sections and --gc-sections.
+#include "catalog.h"
+
+static ULONG registers[1024];
+static unsigned writes;
+static enum PciAddressResult zero;
+
+BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG* value)
+{
+    (void)config;
+
+    if (device || offset >= sizeof(registers) || (offset & (width - 1))) {
+        return FALSE;
+    }
+
+    *value = registers[offset / 4] >> (8 * (offset & 3));
+    if (width < 4) {
+        *value &= (1UL << (8 * width)) - 1;
+    }
+
+    return TRUE;
+}
+
+BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG value)
+{
+    (void)config;
+    (void)device;
+    (void)offset;
+    (void)width;
+    (void)value;
+    ++writes;
+    return FALSE;
+}
+
+// One endpoint with no firmware assignments. The host can map its
+// 16 MiB register BAR but normally has no window at PCI address zero.
+BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
+    const struct PciBarSnapshot* snapshot, struct PciResources* resources, BOOL* supplied)
+{
+    (void)tree;
+    (void)host;
+    (void)function;
+    (void)snapshot;
+    (void)resources;
+    *supplied = FALSE;
+    return TRUE;
+}
+
+BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciDevice* device,
+    const struct PciResources* resources)
+{
+    return catalog->first == device && resources->count == 6;
+}
+
+enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpace space,
+    uint64_t base, uint64_t size, ULONG* address)
+{
+    (void)tree;
+    (void)host;
+
+    if (space == PCI_MEMORY64 && base == 0xc0000000 && size == 0x1000000) {
+        *address = 0xfa000000;
+        return PCI_ADDRESS_MAPPED;
+    }
+
+    return space == PCI_MEMORY32 && !base && size == 1 ? zero : PCI_ADDRESS_INVALID;
+}
+
+BOOL translatePciAddress(APTR tree, APTR host, enum PciAddressSpace space,
+    uint64_t base, uint64_t size, ULONG* address)
+{
+    return lookupPciAddress(tree, host, space, base, size, address) == PCI_ADDRESS_MAPPED;
+}
+
+static BOOL check(ULONG message, unsigned scenario)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x1234, .device_id = 0x5678, .class_code = 0x0c0330},
+        .info.command = 6
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    registers[0] = 0x56781234;
+    registers[1] = 0x00100006;
+    registers[4] = 0xc0000004;
+    registers[6] = 0;
+    registers[12] = 0xfffc0000;
+    registers[0x34 / 4] = 0x40;
+    registers[0x40 / 4] = 0x00027010;
+    registers[0x70 / 4] = message;
+    registers[0x74 / 4] = 0;
+    registers[0x78 / 4] = 0x800;
+    registers[0x100 / 4] = 0x10015;
+    registers[0x104 / 4] = 0x300;
+    registers[0x108 / 4] = 0x420;
+    zero = PCI_ADDRESS_OUTSIDE_WINDOW;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            zero = PCI_ADDRESS_MAPPED;
+            break;
+        case 2:
+            zero = PCI_ADDRESS_INVALID;
+            break;
+        case 3:
+            registers[6] = 0xd0000000;
+            break;
+        case 4:
+            registers[6] = 0xc041;
+            break;
+        case 5:
+            registers[12] |= 1;
+            break;
+        case 6:
+            device.info.function.class_code = 0x010601;
+            break;
+        case 7:
+            registers[0x74 / 4] = 2;
+            break;
+        case 8:
+            registers[0x78 / 4] = 2;
+            break;
+    }
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario) {
+        return !ready && !device.resources_prepared && !writes;
+    }
+
+    return ready && device.resources_prepared && !writes && device.board.base_address[0] == 0xfa000000 &&
+        device.resources.bars[0].size == 0x1000000 && !device.resources.bars[2].size &&
+        device.resources.disabled_rom == 0xfffc0000 && !device.resources.rom.size;
+}
+
+int main(void)
+{
+    const ULONG messages[] = {0x00010005, 0x80000011, 0xc0000011};
+
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned scenario = 0; scenario < (i ? 9 : 7); ++scenario) {
+            if (!check(messages[i], scenario)) {
+                return 1 + 10 * i + scenario;
+            }
+        }
+    }
+
+    return 0;
+}

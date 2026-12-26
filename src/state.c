@@ -69,17 +69,7 @@ static BOOL planZeroBars(struct PciState* state, struct PciDevice* device, const
         return TRUE;
     }
 
-    unsigned skip = 0;
-
-    for (unsigned i = 0; i < bounds->count; ++i) {
-        const struct PciBar* bar = &bounds->bars[i];
-
-        if ((bar->config & 7) == 4) {
-            ++i;
-        } else if (!bar->config && !bar->size) {
-            skip |= 1U << i;
-        }
-    }
+    unsigned skip = zeroBarSlots(bounds);
 
     if (skip) {
         struct PciHost* host = deviceHost(&state->hosts, device);
@@ -129,9 +119,7 @@ static BOOL checkBarRequirements(struct PciState* state, struct PciDevice* devic
 
     struct PciResources bounds = device->resources;
 
-    return (!capability.offset || boundMsixBars(&capability, &bounds)) &&
-        (!xhci || checkXhciBar(&bounds, FALSE)) &&
-        (!ahci || checkSataBar(device->config, slot, &bounds, FALSE)) &&
+    return boundRequiredBars(device, &capability, &bounds) &&
         checkCatalogAssignments(&state->hosts.catalog, device, &bounds) &&
         planZeroBars(state, device, &bounds);
 }

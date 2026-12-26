@@ -2,6 +2,7 @@
 #pragma once
 
 #include "host.h"
+#include "msi.h"
 
 struct PciExtent {
     struct PciExtent* next;
@@ -32,6 +33,37 @@ static inline BOOL needsPciAddress(const struct PciDevice* device, unsigned inde
     const struct PciBar* bar = &device->resources.bars[index];
 
     return bar->size && !(bar->config & 1) && (!bar->address || !device->mappings.bars[index]);
+}
+
+// A zero slot can still contain required registers. Extend only a
+// scratch copy, never the resources used for mapping or publication.
+static inline BOOL boundRequiredBars(const struct PciDevice* device, const struct PciMsix* msix,
+    struct PciResources* bounds)
+{
+    const struct PciFunction* function = &device->info.function;
+
+    return (!msix->offset || boundMsixBars(msix, bounds)) &&
+        (function->class_code != 0x0c0330 || checkXhciBar(bounds, FALSE)) &&
+        (function->class_code != 0x010601 || checkSataBar(device->config, function->device, bounds, FALSE));
+}
+
+// Only the low slot of an unsized memory BAR can be excluded this
+// way. A zero high dword is part of the preceding 64-bit resource.
+static inline unsigned zeroBarSlots(const struct PciResources* bounds)
+{
+    unsigned skip = 0;
+
+    for (unsigned i = 0; i < bounds->count; ++i) {
+        const struct PciBar* bar = &bounds->bars[i];
+
+        if ((bar->config & 7) == 4) {
+            ++i;
+        } else if (!bar->config && !bar->size) {
+            skip |= 1U << i;
+        }
+    }
+
+    return skip;
 }
 
 // Revalidate the pending catalog before the first sizing write.

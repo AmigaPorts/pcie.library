@@ -255,6 +255,51 @@ static BOOL mayPlaceBars(const struct PciCatalog* catalog, const struct PciConfi
     return FALSE;
 }
 
+// Decide before checking for idle interrupts and requests if the only
+// remaining probes would be inaccessible zero slots or a disabled ROM.
+// Leave mixed functions to the catalog's normal two sizing passes.
+static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* catalog,
+    const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources)
+{
+    if (snapshot->probe_decode != 2 || !(device->info.command & 7) || (snapshot->rom & 0x7ff)) {
+        return TRUE;
+    }
+
+    if (snapshot->memory_probes) {
+        if (snapshot->count != 6 || snapshot->memory_probes != zeroBarSlots(resources)) {
+            return TRUE;
+        }
+
+        ULONG logical;
+        enum PciAddressResult result = lookupPciAddress(tree_base, bridge, PCI_MEMORY32, 0, 1, &logical);
+
+        if (result != PCI_ADDRESS_OUTSIDE_WINDOW) {
+            return result != PCI_ADDRESS_INVALID;
+        }
+
+        struct PciMsix msix;
+        struct PciResources bounds = *resources;
+
+        if (!readMsixCapability(device->config, device->info.function.device, &msix) ||
+            !boundRequiredBars(device, &msix, &bounds)) {
+            return FALSE;
+        }
+
+        if (snapshot->memory_probes != zeroBarSlots(&bounds)) {
+            return TRUE;
+        }
+    }
+
+    if (snapshot->rom && mayPlaceBars(catalog, device->config)) {
+        return TRUE;
+    }
+
+    snapshot->memory_probes = 0;
+    snapshot->skip_rom = snapshot->rom != 0;
+    snapshot->probe_decode = 0;
+    return TRUE;
+}
+
 static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalog,
     struct pci_dev* board, BOOL allow_probe)
 {
@@ -315,13 +360,6 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    // No sizing writes means no need to interrupt decoding or forwarding.
-    // Revalidate the live sizes and assignments after address translation.
-    if (!snapshot.probe_decode) {
-        return probeSavedBars(NULL, &snapshot, &resources) &&
-            prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
-    }
-
     // Host and ISA bridges describe system decoding, not endpoint BARs. Their
     // decode-enable bits can be read-only one (RAM and legacy I/O stay enabled).
     // A type-0 system bridge with no assigned BAR or ROM needs no sizing writes;
@@ -329,7 +367,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     // Do not apply this to endpoints or silently discard a nonzero bridge BAR.
     ULONG bridge_class = device->info.function.class_code >> 8;
 
-    if ((bridge_class == 0x0600 || bridge_class == 0x0601) && !(header & 0x7f)) {
+    if (snapshot.probe_decode && (bridge_class == 0x0600 || bridge_class == 0x0601) && !(header & 0x7f)) {
         BOOL empty = !snapshot.rom;
 
         for (unsigned i = 0; i < snapshot.count; ++i) {
@@ -343,6 +381,17 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
 
             return prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
         }
+    }
+
+    if (!allow_probe && !planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
+        return FALSE;
+    }
+
+    // No sizing writes means no need to interrupt decoding or forwarding.
+    // Revalidate the live sizes and assignments after address translation.
+    if (!snapshot.probe_decode) {
+        return probeSavedBars(NULL, &snapshot, &resources) &&
+            prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
     }
 
     if (snapshot.count == 2) {
