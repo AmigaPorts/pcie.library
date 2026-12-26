@@ -26,6 +26,7 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
     return readConfig(config, slot, 0, 4, &identity) && identity == function->identity &&
         readConfig(config, slot, 14, 1, &header) && header == function->header &&
         snapshotBars(config, slot, header, &current) && sameAssignments(saved, &current) &&
+        sameProbeClass(function) &&
         readConfig(config, slot, 4, 2, &command) && command == function->command && command != 0xffff;
 }
 
@@ -61,7 +62,7 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
     const struct PciProbe function = {
         .config = device->config, .device = info->device,
         .identity = (ULONG)info->device_id << 16 | info->vendor_id,
-        .header = info->header_type, .command = device->info.command
+        .class_revision = classRevision(info), .header = info->header_type, .command = device->info.command
     };
 
     if (!sameConfiguration(&function, saved)) {
@@ -421,7 +422,8 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
 
     ULONG disabled = command & ~(ULONG)snapshot.probe_decode, observed;
     const struct PciProbe original = {
-        .config = config, .device = slot, .identity = identity, .header = header, .command = command
+        .config = config, .device = slot, .identity = identity,
+        .class_revision = classRevision(&device->info.function), .header = header, .command = command
     };
     struct PciProbe function = original;
     function.command = disabled;
@@ -483,8 +485,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
     // Even an unavailable mapping must leave a successfully restored device in
     // its original decode state. It does not authorize reassignment or publication.
     if (!restoreCommand(&function, command, &snapshot) || !mapped || !sameProbeState(&function) ||
-        ((command != disabled || function.power_control || function.msi || function.msix) &&
-            !sameConfiguration(&original, &snapshot))) {
+        !sameConfiguration(&original, &snapshot)) {
         return FALSE;
     }
 

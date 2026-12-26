@@ -10,6 +10,11 @@ struct PciFunction {
     UBYTE revision, header_type;
 };
 
+static inline ULONG classRevision(const struct PciFunction* function)
+{
+    return (function->class_code << 8) | function->revision;
+}
+
 enum PciScanResult { PCI_SCAN_RETRY = -2,
     PCI_SCAN_ERROR,
     PCI_SCAN_END,

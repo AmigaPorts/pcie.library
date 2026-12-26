@@ -54,6 +54,7 @@ static BOOL exercise(unsigned after, unsigned offset, ULONG bits, BOOL accept)
 
     registers[0] = 0x56781234;
     registers[1] = offset == 0x3c ? 0 : 0x00100000;
+    registers[2] = 0x06040001;
     registers[3] = 1UL << 16;
     registers[4] = 0x10004004;
     registers[5] = 2;
@@ -106,6 +107,12 @@ int main(void)
         // Replacing a capability at a saved offset invalidates the probe.
         if (after && (!exercise(after, 0x60, 1, FALSE) || !exercise(after, 0x40, 1, FALSE))) {
             return 20 + after;
+        }
+
+        // A changed programming interface or revision must stop new
+        // sizing writes without preventing restoration of the old masks.
+        if (after && (!exercise(after, 8, 0x100, FALSE) || !exercise(after, 8, 1, FALSE))) {
+            return 30 + after;
         }
     }
 

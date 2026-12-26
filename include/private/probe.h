@@ -88,11 +88,18 @@ struct PciBarSnapshot {
 
 struct PciProbe {
     const struct PciConfig* config;
-    ULONG device, identity, header, command;
+    ULONG device, identity, class_revision, header, command;
     UBYTE device_status;
     UBYTE power_control, power_state;
     UBYTE msi, msix;
 };
+
+static inline BOOL sameProbeClass(const struct PciProbe* function)
+{
+    ULONG value;
+
+    return readConfig(function->config, function->device, 8, 4, &value) && value == function->class_revision;
+}
 
 static inline BOOL hasProbeChecks(const struct PciProbe* function)
 {

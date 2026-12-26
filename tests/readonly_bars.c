@@ -6,6 +6,7 @@
 static ULONG registers[1024];
 static unsigned writes;
 static enum PciAddressResult zero;
+static ULONG change_on_map;
 
 BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG* value)
 {
@@ -61,6 +62,8 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
     (void)host;
 
     if (space == PCI_MEMORY64 && base == 0xc0000000 && size == 0x1000000) {
+        registers[2] ^= change_on_map;
+        change_on_map = 0;
         *address = 0xfa000000;
         return PCI_ADDRESS_MAPPED;
     }
@@ -79,13 +82,15 @@ static BOOL check(ULONG message, unsigned scenario)
     struct PciConfig config = {0};
     struct PciDevice device = {
         .config = &config,
-        .info.function = {.vendor_id = 0x1234, .device_id = 0x5678, .class_code = 0x0c0330},
+        .info.function = {.vendor_id = 0x1234, .device_id = 0x5678, .class_code = 0x0c0330, .revision = 3},
         .info.command = 6
     };
     struct PciCatalog catalog = {&device, &device, 1};
 
     registers[0] = 0x56781234;
     registers[1] = 0x00100006;
+    registers[2] = 0x0c033003;
+    change_on_map = 0;
     registers[4] = 0xc0000004;
     registers[6] = 0;
     registers[12] = 0xfffc0000;
@@ -119,12 +124,22 @@ static BOOL check(ULONG message, unsigned scenario)
             break;
         case 6:
             device.info.function.class_code = 0x010601;
+            registers[2] = 0x01060103;
             break;
         case 7:
             registers[0x74 / 4] = 2;
             break;
         case 8:
             registers[0x78 / 4] = 2;
+            break;
+        case 9:
+            registers[2] = 0x0c032003;
+            break;
+        case 10:
+            change_on_map = 0x1000;
+            break;
+        case 11:
+            change_on_map = 1;
             break;
     }
 
@@ -143,9 +158,13 @@ int main(void)
     const ULONG messages[] = {0x00010005, 0x80000011, 0xc0000011};
 
     for (unsigned i = 0; i < 3; ++i) {
-        for (unsigned scenario = 0; scenario < (i ? 9 : 7); ++scenario) {
+        for (unsigned scenario = 0; scenario < 12; ++scenario) {
+            if (!i && (scenario == 7 || scenario == 8)) {
+                continue;
+            }
+
             if (!check(messages[i], scenario)) {
-                return 1 + 10 * i + scenario;
+                return 1 + 12 * i + scenario;
             }
         }
     }

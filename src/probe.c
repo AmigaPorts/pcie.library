@@ -118,15 +118,17 @@ static BOOL sameTarget(const struct PciProbe* function, ULONG offset, ULONG low,
 static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
     ULONG offset, ULONG low, ULONG high, BOOL wide)
 {
+    // Keep the class check out of readRegister so a mask already
+    // written can be undone even if the programming interface changes.
     if (snapshot->count == 2) {
         if (!checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
             return FALSE;
         }
     } else if (!hasProbeChecks(function)) {
-        return TRUE;
+        return sameProbeClass(function);
     }
 
-    return probeRequestsIdle(function) && sameTarget(function, offset, low, high, wide);
+    return probeRequestsIdle(function) && sameProbeClass(function) && sameTarget(function, offset, low, high, wide);
 }
 
 static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,
@@ -343,7 +345,7 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
         }
     }
 
-    if (function && !sameProbeState(function)) {
+    if (function && (!sameProbeState(function) || !sameProbeClass(function))) {
         return FALSE;
     }
 
@@ -370,6 +372,7 @@ BOOL probeResources(const struct PciConfig* config, ULONG device, struct PciReso
 
     return resources && readConfig(config, device, 0, 4, &function.identity) &&
         (function.identity & 65535) != 65535 && (function.identity & 65535) != 1 &&
+        readConfig(config, device, 8, 4, &function.class_revision) &&
         readConfig(config, device, 14, 1, &function.header) &&
         readConfig(config, device, 4, 2, &function.command) &&
         snapshotBars(config, device, function.header, &snapshot) &&

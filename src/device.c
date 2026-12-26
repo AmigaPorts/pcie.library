@@ -2,17 +2,18 @@
 #include "catalog.h"
 #include "capability.h"
 
-// Use the same identity, header and command checks before a probe,
-// while checking a bridge's children and when revalidating placements.
+// The programming interface determines which BARs must cover controller
+// registers. Revalidate it along with the IDs before using the catalog.
 BOOL checkCatalogFunction(const struct PciDevice* device)
 {
     const struct PciFunction* function = &device->info.function;
     const struct PciConfig* config = device->config;
     ULONG slot = function->device;
-    ULONG identity, header, command;
+    ULONG identity, class_revision, header, command;
 
     return readConfig(config, slot, 0, 4, &identity) && (identity & 65535) != 65535 && (identity & 65535) != 1 &&
         identity == ((ULONG)function->device_id << 16 | function->vendor_id) &&
+        readConfig(config, slot, 8, 4, &class_revision) && class_revision == classRevision(function) &&
         readConfig(config, slot, 14, 1, &header) && (header & 0x7f) <= 1 && header == function->header_type &&
         readConfig(config, slot, 4, 2, &command) && command != 0xffff && command == device->info.command;
 }
