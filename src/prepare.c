@@ -192,13 +192,13 @@ static BOOL restoreCommand(const struct PciProbe* function, ULONG command, const
                 return FALSE;
             }
 
-            // Do not overwrite a command change made during the layout
-            // check, particularly a change to bus mastering.
-            if (!readConfig(config, slot, 4, 2, &observed)) {
+            // A matching SATAGC value does not guarantee that the BARs
+            // or bus master setting stayed put during the layout read.
+            if (!snapshotBars(config, slot, header, &current) || !readConfig(config, slot, 4, 2, &observed)) {
                 continue;
             }
 
-            if (observed != function->command) {
+            if (observed != function->command || !sameAssignments(saved, &current)) {
                 return FALSE;
             }
         }

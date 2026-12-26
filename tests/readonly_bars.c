@@ -11,6 +11,7 @@ static ULONG change_on_map;
 static BOOL conflict, firmware;
 static unsigned change_after;
 static unsigned command_change_after;
+static unsigned move_after, move_bar;
 
 enum RestoreFault {
     NO_FAULT,
@@ -41,6 +42,12 @@ BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsi
         (writes != 5 || mapped)) {
         registers[1] ^= mapped ? 4 : 1;
         command_change_after = 0;
+    }
+
+    // The selector can still match after a firmware reassignment.
+    if (offset == 0x9c && move_after && writes == move_after && (writes != 5 || mapped)) {
+        registers[4 + move_bar] ^= 0x1000;
+        move_after = 0;
     }
 
     // Fail the selector read during command recovery. Another owner
@@ -508,6 +515,32 @@ static BOOL checkPchSata(ULONG control, unsigned change)
         device.resources.bars[5].size == abar_sizes[abar];
 }
 
+static BOOL checkMovedSataBar(unsigned step, unsigned index)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0xa102, .class_code = 0x010601},
+        .info.command = 7
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setupPchSata(0x10, 7);
+    if (!prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board) || writes) {
+        return FALSE;
+    }
+
+    ULONG moved = registers[4 + index] ^ 0x1000;
+    move_bar = index;
+    move_after = step;
+
+    // Leave I/O decode off. Neither a sizing write nor a stale restore
+    // may replace the new assignment, including the current target.
+    return !prepareAssignedDevice(&config, &catalog, &catalog, &device.board) &&
+        !device.resources_prepared && !move_after && writes == step &&
+        registers[1] == 6 && registers[4 + index] == moved;
+}
+
 static BOOL checkDisabledSataPorts(unsigned unassigned)
 {
     struct PciConfig config = {0};
@@ -609,6 +642,14 @@ int main(void)
     for (unsigned unassigned = 1; unassigned < 8; ++unassigned) {
         if (!checkDisabledSataPorts(unassigned)) {
             return 122 + unassigned;
+        }
+    }
+
+    for (unsigned step = 1; step <= 5; step += 2) {
+        for (unsigned index = 0; index < 6; ++index) {
+            if (!checkMovedSataBar(step, index)) {
+                return 130 + step;
+            }
         }
     }
 
