@@ -113,6 +113,32 @@ static BOOL sameTarget(const struct PciProbe* function, ULONG offset, ULONG low,
         readRegister(function, offset, &value, &good) && value == low && good;
 }
 
+// A change elsewhere in the header invalidates the sizing pass even
+// when the next target still matches. Check the target separately since
+// a 64-bit BAR can already be returning a mask in its low dword.
+static BOOL sameOtherBars(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
+    ULONG offset, BOOL wide)
+{
+    ULONG value;
+
+    for (unsigned i = 0; i < snapshot->count; ++i) {
+        ULONG reg = 0x10 + 4 * i;
+
+        if (reg == offset || (wide && reg == offset + 4)) {
+            continue;
+        }
+
+        if (!readConfig(function->config, function->device, reg, 4, &value) || value != snapshot->bars[i]) {
+            return FALSE;
+        }
+    }
+
+    ULONG rom = snapshot->count == 2 ? 0x38 : 0x30;
+
+    return offset == rom || (readConfig(function->config, function->device, rom, 4, &value) &&
+        value == snapshot->rom);
+}
+
 // A bridge can enter reset or change routing between mask writes. Check
 // the target again after reading forwarding, device and power status.
 static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
@@ -124,11 +150,10 @@ static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapsho
         if (!checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
             return FALSE;
         }
-    } else if (!hasProbeChecks(function)) {
-        return sameProbeClass(function);
     }
 
-    return probeRequestsIdle(function) && sameProbeClass(function) && sameTarget(function, offset, low, high, wide);
+    return probeRequestsIdle(function) && sameProbeClass(function) &&
+        sameOtherBars(function, snapshot, offset, wide) && sameTarget(function, offset, low, high, wide);
 }
 
 static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,
@@ -139,9 +164,9 @@ static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSn
     ULONG value;
     BOOL good = TRUE;
 
-    // Check both halves before sizing. The upper half is still a firmware
-    // assignment after the low write, so confirm it again before touching it.
-    if (!sameTarget(function, offset, low, high, wide)) {
+    // Check the target before using any saved capability offsets.
+    // canProbe checks it again immediately before the write.
+    if ((snapshot->count == 2 || hasProbeChecks(function)) && !sameTarget(function, offset, low, high, wide)) {
         return FALSE;
     }
 
@@ -151,15 +176,19 @@ static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSn
         return FALSE;
     }
 
+    // Keep the first low mask for recovery. A different value after
+    // writing the upper half must never become our restore condition.
+    BOOL have_low = readForRestore(function, offset, 4, low_mask, &good);
     BOOL high_written = FALSE;
-    if (wide) {
+
+    if (wide && have_low && good) {
         // A device may already report the full upper mask in response
         // to the low write. Leave that dword untouched and require the
         // original value to return when we restore the low assignment.
         if (!readRegister(function, offset + 4, &value, &good) || !good) {
             good = FALSE;
         } else if (value == high) {
-            high_written = canProbe(function, snapshot, offset + 4, high, 0, FALSE) &&
+            high_written = canProbe(function, snapshot, offset, *low_mask, high, TRUE) &&
                 writeConfig(config, device, offset + 4, 4, probe);
             good = high_written;
         } else if (value != 0xffffffff) {
@@ -167,7 +196,6 @@ static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSn
         }
     }
 
-    BOOL have_low = readForRestore(function, offset, 4, low_mask, &good);
     BOOL have_high = wide && readForRestore(function, offset + 4, 4, high_mask, &good);
 
     // Check each mask again before replacing it. A failure on the high
@@ -351,6 +379,12 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
 
     if (function && snapshot->count == 2 &&
         !checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
+        return FALSE;
+    }
+
+    // Explicit probes have no catalog caller to verify the final
+    // assignments before publishing the result.
+    if (include_unassigned_rom && !sameOtherBars(function, snapshot, 0, FALSE)) {
         return FALSE;
     }
 

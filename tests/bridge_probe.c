@@ -74,7 +74,19 @@ static BOOL exercise(unsigned after, unsigned offset, ULONG bits, BOOL accept)
     }
 
     BOOL ok = probeResources(&config, 0, &result);
-    if (registers[4] != 0x10004004 || registers[5] != 2 || registers[0x38 / 4] != 0xfed00000) {
+    ULONG low = 0x10004004, high = 2, rom = 0xfed00000;
+
+    if (offset == 0x10) {
+        // A low mask changed during the upper write no longer belongs
+        // to the probe. Restore only the high dword in this case.
+        low = (after == 2 ? 0xffffc004 : low) ^ bits;
+    } else if (offset == 0x14) {
+        high ^= bits;
+    } else if (offset == 0x38) {
+        rom ^= bits;
+    }
+
+    if (registers[4] != low || registers[5] != high || registers[0x38 / 4] != rom) {
         return FALSE;
     }
 
@@ -86,6 +98,10 @@ static BOOL exercise(unsigned after, unsigned offset, ULONG bits, BOOL accept)
     // After the first mask, only restore the low half. Once both halves
     // were written, restore the pair but leave the ROM alone.
     unsigned expected = !after ? 0 : after == 1 ? 2 : after <= 4 ? 4 : 6;
+    if (offset == 0x10 && after == 2) {
+        expected = 3;
+    }
+
     return !ok && writes == expected && result.count == 6;
 }
 
@@ -114,6 +130,22 @@ int main(void)
         if (after && (!exercise(after, 8, 0x100, FALSE) || !exercise(after, 8, 1, FALSE))) {
             return 30 + after;
         }
+
+        // Move the ROM while sizing BAR0 or move the restored BAR
+        // before or during ROM sizing, including the last restore.
+        if (after && after <= 4 && !exercise(after, 0x38, 0x10000, FALSE)) {
+            return 40 + after;
+        }
+
+        if (after >= 4 && (!exercise(after, 0x10, 0x4000, FALSE) || !exercise(after, 0x14, 1, FALSE))) {
+            return 50 + after;
+        }
+    }
+
+    // Both changes replace the 16 KiB mask. The 8 KiB response would
+    // even pass the alignment check on the original assignment.
+    if (!exercise(2, 0x10, 0x4000, FALSE) || !exercise(2, 0x10, 0x2000, FALSE)) {
+        return 60;
     }
 
     return 0;
