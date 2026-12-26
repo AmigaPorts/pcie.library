@@ -1,6 +1,20 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
+// Intel 100 Series/C230 PCH-H, 332691-001EN section 18.1.11.
+// The xHCI MBAR implements address bits 63:16. A sizing write can
+// set BAR write status in USBLEGCTLSTS before the USB driver takes over.
+#define PCH_XHCI_SIZE 0x10000U
+
+static BOOL hasPchXhciBar(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
+{
+    const struct PciFunction* function = &device->info.function;
+
+    return function->vendor_id == 0x8086 && function->device_id == 0xa12f &&
+        function->class_code == 0x0c0330 && snapshot->count == 6 &&
+        !snapshot->shifts[0] && (snapshot->bars[0] & 15) == 4;
+}
+
 static BOOL sameAssignments(const struct PciBarSnapshot* saved, const struct PciBarSnapshot* current)
 {
     if (saved->count != current->count || saved->rom != current->rom) {
@@ -41,6 +55,10 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
 
     // Both firmware properties can agree on a stale size. Reject that
     // assignment before translating it, even if its base is unchanged.
+    if (hasPchXhciBar(device, saved) && resources->bars[0].size != PCH_XHCI_SIZE) {
+        return FALSE;
+    }
+
     unsigned resizable = 0;
     for (unsigned i = 0; i < saved->count; ++i) {
         if (saved->shifts[i]) {
@@ -260,14 +278,15 @@ static BOOL mayPlaceBars(const struct PciCatalog* catalog, const struct PciConfi
 // remaining probes would be inaccessible zero slots or a disabled ROM.
 // Leave mixed functions to the catalog's normal two sizing passes.
 static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* catalog,
-    const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources)
+    const struct PciDevice* device, struct PciBarSnapshot* snapshot, const struct PciResources* resources,
+    unsigned probes)
 {
     if (snapshot->probe_decode != 2 || (snapshot->rom & 0x7ff)) {
         return TRUE;
     }
 
-    if (snapshot->memory_probes) {
-        if (!canSkipZeroBars(device, snapshot->count) || snapshot->memory_probes != zeroBarSlots(resources)) {
+    if (probes) {
+        if (!canSkipZeroBars(device, snapshot->count) || probes != zeroBarSlots(resources)) {
             return TRUE;
         }
 
@@ -286,7 +305,7 @@ static BOOL planReadOnly(APTR tree_base, APTR bridge, const struct PciCatalog* c
             return FALSE;
         }
 
-        if (snapshot->memory_probes != zeroBarSlots(&bounds)) {
+        if (probes != zeroBarSlots(&bounds)) {
             return TRUE;
         }
     }
@@ -391,14 +410,30 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if ((!allow_probe || (snapshot.count == 2 && !device->resources.count)) &&
-        !planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
-        return FALSE;
+    // Keep the normal checks for zero slots and MSI-X. If another slot
+    // needs probing, leave the original sizing plan intact.
+    BOOL fixed = hasPchXhciBar(device, &snapshot) && resources.bars[0].address &&
+        !snapshot.rom && !resources.resizable && (command & 7);
+
+    if (fixed || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
+        unsigned probes = fixed ? snapshot.memory_probes & ~1U : snapshot.memory_probes;
+
+        if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources, probes)) {
+            return FALSE;
+        }
     }
 
     // No sizing writes means no need to interrupt decoding or forwarding.
     // Revalidate the live sizes and assignments after address translation.
     if (!snapshot.probe_decode) {
+        if (fixed) {
+            ULONG mask = ~(PCH_XHCI_SIZE - 1) | 4;
+
+            return decodeBar(snapshot.bars[0], snapshot.bars[1], mask, UINT32_MAX, &resources.bars[0]) &&
+                checkCatalogAssignments(catalog, device, &resources) &&
+                prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
+        }
+
         return probeSavedBars(NULL, &snapshot, &resources) &&
             prepareUnprobedResources(tree_base, bridge, device, &snapshot, &resources);
     }

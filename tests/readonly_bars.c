@@ -7,6 +7,7 @@ static ULONG registers[1024];
 static unsigned writes;
 static enum PciAddressResult zero;
 static ULONG change_on_map;
+static BOOL conflict, firmware;
 
 BOOL readConfig(const struct PciConfig* config, ULONG device, ULONG offset, unsigned width, ULONG* value)
 {
@@ -35,24 +36,27 @@ BOOL writeConfig(const struct PciConfig* config, ULONG device, ULONG offset, uns
     return FALSE;
 }
 
-// One function with no firmware assignments. The host can map its
-// 16 MiB register BAR but normally has no window at PCI address zero.
+// One function, normally with no firmware assignments or window at zero.
 BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
     const struct PciBarSnapshot* snapshot, struct PciResources* resources, BOOL* supplied)
 {
     (void)tree;
     (void)host;
     (void)function;
-    (void)snapshot;
-    (void)resources;
-    *supplied = FALSE;
+    *supplied = firmware;
+    if (firmware) {
+        *resources = (struct PciResources){.count = 6};
+        return decodeBar(snapshot->bars[0], snapshot->bars[1], 0xff000004, UINT32_MAX, &resources->bars[0]);
+    }
+
     return TRUE;
 }
 
 BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciDevice* device,
     const struct PciResources* resources)
 {
-    return catalog->first == device && resources->count == (device->info.function.header_type ? 2 : 6);
+    return catalog->first == device && resources->count == (device->info.function.header_type & 0x7f ? 2 : 6) &&
+        !(conflict && resources->bars[0].size == 0x10000);
 }
 
 enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpace space,
@@ -61,7 +65,8 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
     (void)tree;
     (void)host;
 
-    if ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000) {
+    if ((space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) && size == 0x10000) ||
+        ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000)) {
         registers[2] ^= change_on_map;
         change_on_map = 0;
         *address = 0xfa000000;
@@ -84,6 +89,7 @@ static void setup(ULONG class_revision, ULONG message)
     registers[2] = class_revision;
     registers[3] = 0;
     change_on_map = 0;
+    conflict = firmware = FALSE;
     registers[4] = 0xc0000004;
     registers[5] = 0;
     registers[6] = 0;
@@ -219,6 +225,82 @@ static BOOL checkBridge(unsigned scenario)
         device.resources.disabled_rom == 0xfffc0000;
 }
 
+static BOOL checkPchXhci(unsigned scenario)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0xa12f, .class_code = 0x0c0330, .header_type = 0x80},
+        .info.command = 6
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x0c033000, 0x80000011);
+    registers[0] = 0xa12f8086;
+    registers[3] = 0x00800000;
+    registers[12] = 0;
+    registers[0x100 / 4] = 0;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            registers[4] = 4;
+            registers[5] = 1;
+            break;
+        case 2:
+            device.info.function.device_id++;
+            registers[0] += 0x10000;
+            break;
+        case 3:
+            device.info.function.class_code = 0x0c0320;
+            registers[2] = 0x0c032000;
+            break;
+        case 4:
+            registers[4] |= 0x8000;
+            break;
+        case 5:
+            registers[4] = 4;
+            break;
+        case 6:
+            registers[4] |= 8;
+            break;
+        case 7:
+            registers[6] = 0xd0000000;
+            break;
+        case 8:
+            zero = PCI_ADDRESS_MAPPED;
+            break;
+        case 9:
+            registers[0x74 / 4] = 2;
+            break;
+        case 10:
+            change_on_map = 1;
+            break;
+        case 11:
+            conflict = TRUE;
+            break;
+        case 12:
+            firmware = TRUE;
+            break;
+        case 13:
+            device.info.command = 0;
+            registers[1] &= ~7U;
+            break;
+    }
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario > 1) {
+        return !ready && !device.resources_prepared && !writes;
+    }
+
+    const struct PciBar* bar = &device.resources.bars[0];
+    return ready && device.resources_prepared && !writes && !device.resources.resizable &&
+        device.board.base_address[0] == 0xfa000000 && bar->size == 0x10000 &&
+        bar->mask == UINT64_C(0xffffffffffff0004) &&
+        bar->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000);
+}
+
 int main(void)
 {
     const ULONG messages[] = {0x00010005, 0x80000011, 0xc0000011};
@@ -238,6 +320,12 @@ int main(void)
     for (unsigned scenario = 0; scenario < 8; ++scenario) {
         if (!checkBridge(scenario)) {
             return 40 + scenario;
+        }
+    }
+
+    for (unsigned scenario = 0; scenario < 14; ++scenario) {
+        if (!checkPchXhci(scenario)) {
+            return 50 + scenario;
         }
     }
 
