@@ -47,7 +47,10 @@ static LONG reserveMessages(struct ExecBase* SysBase, PciInterruptProvider* prov
     if (result > 0) {
         device->interrupt_type = type;
         device->interrupt_provider = provider;
-    } else if (!allocation->messages.messages) {
+    } else if (allocation->messages.messages) {
+        // Partial MSI-X reservation failed and the provider refused rollback.
+        allocation->phase = PCI_INTERRUPT_RELEASING;
+    } else {
         device->interrupt_allocation = NULL;
         freePciData(SysBase, allocation, sizeof(*allocation));
     }
@@ -60,7 +63,7 @@ LONG reserveDeviceInterrupts(struct ExecBase* SysBase, PciInterruptProvider* pro
 {
     struct PciDevice* device = catalogDevice(catalog, board);
 
-    if (!SysBase || !device || !maximum || minimum > maximum || !flags || (flags & ~PCI_IRQ_ALL_TYPES)) {
+    if (!SysBase || !device || !validInterruptRequest(minimum, maximum, flags)) {
         return PCIE_ERR_INVAL;
     }
 

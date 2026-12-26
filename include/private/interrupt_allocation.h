@@ -4,6 +4,7 @@
 #include "catalog.h"
 #include "message_allocation.h"
 #include "msi.h"
+#include <libraries/pci_constants.h>
 
 enum PciInterruptPhase {
     PCI_INTERRUPT_RESERVED,
@@ -24,6 +25,11 @@ struct PciInterruptAllocation {
     struct Interrupt** servers;
     ULONG server_count;
 };
+
+static inline BOOL validInterruptRequest(ULONG minimum, ULONG maximum, ULONG flags)
+{
+    return maximum && minimum <= maximum && flags && !(flags & ~PCI_IRQ_ALL_TYPES);
+}
 
 // Private reservation phase of the PCI interrupt coordinator. Validate the
 // catalog identity, then select only permitted types in MSI-X, MSI, INTx order.

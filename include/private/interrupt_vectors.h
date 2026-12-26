@@ -28,7 +28,8 @@ void initPciInterruptServer(struct PciInterruptServer* server);
 // must be quiescent during setup; quiesce/drain before removal/free. Keep the
 // provider open until all retained ownership is gone, including failed cleanup.
 // Allocation selects/programs but leaves delivery disabled until a server is
-// added. Negative allocation may retain cleanup state; free retries it.
+// added. Free or a subsequent allocation can retry incomplete retirement.
+// Removing a single server never relinquishes the vector allocation.
 LONG allocateInterruptVectors(struct ExecBase* exec_base, PciInterruptProvider* interrupt_base,
     struct PciCatalog* catalog, struct pci_dev* board, ULONG minimum, ULONG maximum, ULONG flags);
 LONG freeInterruptVectors(struct ExecBase* exec_base, struct PciCatalog* catalog, struct pci_dev* board);
@@ -42,6 +43,8 @@ LONG addInterruptVectorServer(struct ExecBase* exec_base, struct PciCatalog* cat
     struct pci_dev* board, ULONG vector, struct Interrupt* server);
 LONG remInterruptVectorServer(struct PciCatalog* catalog, struct pci_dev* board,
     ULONG vector, struct Interrupt* server);
+LONG remLegacyInterruptServer(struct ExecBase* exec_base, struct PciCatalog* catalog,
+    struct pci_dev* board, struct Interrupt* server);
 
 // ISR-safe queries/masking: no allocation, lock or provider reconfiguration.
 // The caller retains/excludes competing users of the device and binding.

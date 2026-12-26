@@ -12,8 +12,6 @@ static LONG detach(struct PciCatalog* catalog, struct PciDevice* device, ULONG v
     struct PciInterruptServer* server = &device->interrupt_set->servers[vector];
 
     if (!server->bound) {
-        server->owner = NULL;
-
         return PCIE_OK;
     }
 
@@ -35,7 +33,12 @@ static LONG detach(struct PciCatalog* catalog, struct PciDevice* device, ULONG v
 
     if (!result) {
         server->bound = FALSE;
-        server->owner = NULL;
+
+        // During whole-set teardown retain the comparison key until the
+        // provider releases its reservation. The callback only uses client.
+        if (device->interrupt_set->ready) {
+            server->owner = NULL;
+        }
     }
 
     return result;
@@ -88,17 +91,40 @@ LONG freeInterruptVectors(struct ExecBase* SysBase, struct PciCatalog* catalog, 
     return PCIE_OK;
 }
 
+LONG remLegacyInterruptServer(struct ExecBase* SysBase, struct PciCatalog* catalog,
+    struct pci_dev* board, struct Interrupt* client)
+{
+    struct PciDevice* device = catalogDevice(catalog, board);
+    struct PciInterruptSet* set = device ? device->interrupt_set : NULL;
+
+    // Legacy registration allocates exactly one vector. Validate before
+    // retiring any client, including on retries after a refused release.
+    if (!client || !set || set->count != 1 || set->servers[0].owner != client) {
+        return PCIE_ERR_INVAL;
+    }
+
+    return freeInterruptVectors(SysBase, catalog, board);
+}
+
 LONG allocateInterruptVectors(struct ExecBase* SysBase, PciInterruptProvider* interrupt_base,
     struct PciCatalog* catalog, struct pci_dev* board, ULONG minimum, ULONG maximum, ULONG flags)
 {
     struct PciDevice* device = catalogDevice(catalog, board);
 
-    if (!SysBase || !device) {
+    if (!SysBase || !device || !validInterruptRequest(minimum, maximum, flags)) {
         return PCIE_ERR_INVAL;
     }
 
-    if (device->interrupt_set) {
-        return PCIE_ERR_BUSY;
+    struct PciInterruptSet* previous = device->interrupt_set;
+    struct PciInterruptAllocation* allocation = device->interrupt_allocation;
+
+    // FreeIntVectors cannot tell its caller that cleanup failed. Retry only
+    // whole-set retirement or a reservation already being rolled back. Even
+    // an empty ready set still belongs to the caller that allocated it.
+    if (previous || (allocation && allocation->phase == PCI_INTERRUPT_RELEASING)) {
+        if ((previous && previous->ready) || freeInterruptVectors(SysBase, catalog, board)) {
+            return PCIE_ERR_BUSY;
+        }
     }
 
     LONG count = reserveDeviceInterrupts(SysBase, interrupt_base, catalog, board, minimum, maximum, flags);
@@ -111,7 +137,7 @@ LONG allocateInterruptVectors(struct ExecBase* SysBase, PciInterruptProvider* in
 
     if (!set) {
         // A refused release stays reachable through the private device record;
-        // FreeIntVectors can retry even though no coordinator set was created.
+        // FreeIntVectors or the next allocation can retry without a set.
         releaseDeviceReservations(SysBase, catalog, board);
 
         return PCIE_ERR_NOMEM;

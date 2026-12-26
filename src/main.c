@@ -761,8 +761,7 @@ static void remLegacyServer(PCI_SELF, struct Interrupt* server PCI_REG("a0"),
     struct ExecBase* SysBase = state->exec_base;
 
     disableDispatch(SysBase);
-    remInterruptVectorServer(&state->hosts.catalog, board, 0, server);
-    freeInterruptVectors(SysBase, &state->hosts.catalog, board);
+    remLegacyInterruptServer(SysBase, &state->hosts.catalog, board, server);
     enableDispatch(SysBase);
     unlockLibrary(state);
 }
