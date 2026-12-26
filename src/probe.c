@@ -110,15 +110,23 @@ static BOOL sameTarget(const struct PciProbe* function, ULONG offset, ULONG low,
         readRegister(function, offset, &value, &good) && value == low && good;
 }
 
-// Do not issue a sizing write using an assignment or command that changed
-// while reading device or power status. The upper half can move independently.
-static BOOL canProbe(const struct PciProbe* function, ULONG offset, ULONG low, ULONG high, BOOL wide)
+// A bridge can enter reset or change routing between mask writes. Check
+// the target again after reading forwarding, device and power status.
+static BOOL canProbe(const struct PciProbe* function, const struct PciBarSnapshot* snapshot,
+    ULONG offset, ULONG low, ULONG high, BOOL wide)
 {
-    return (!function->device_status && !function->power_control) ||
-        (probeRequestsIdle(function) && sameTarget(function, offset, low, high, wide));
+    if (snapshot->count == 2) {
+        if (!checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
+            return FALSE;
+        }
+    } else if (!function->device_status && !function->power_control) {
+        return TRUE;
+    }
+
+    return probeRequestsIdle(function) && sameTarget(function, offset, low, high, wide);
 }
 
-static BOOL probeRegister(const struct PciProbe* function, ULONG offset,
+static BOOL probeRegister(const struct PciProbe* function, const struct PciBarSnapshot* snapshot, ULONG offset,
     ULONG low, ULONG high, BOOL wide, ULONG probe, ULONG* low_mask, ULONG* high_mask)
 {
     const struct PciConfig* config = function->config;
@@ -134,7 +142,7 @@ static BOOL probeRegister(const struct PciProbe* function, ULONG offset,
 
     // writeConfig reports failure before issuing the store. A register
     // we did not write must not be included in the recovery sequence.
-    if (!canProbe(function, offset, low, high, wide) || !writeConfig(config, device, offset, 4, probe)) {
+    if (!canProbe(function, snapshot, offset, low, high, wide) || !writeConfig(config, device, offset, 4, probe)) {
         return FALSE;
     }
 
@@ -146,7 +154,7 @@ static BOOL probeRegister(const struct PciProbe* function, ULONG offset,
         if (!readRegister(function, offset + 4, &value, &good) || !good) {
             good = FALSE;
         } else if (value == high) {
-            high_written = canProbe(function, offset + 4, high, 0, FALSE) &&
+            high_written = canProbe(function, snapshot, offset + 4, high, 0, FALSE) &&
                 writeConfig(config, device, offset + 4, 4, probe);
             good = high_written;
         } else if (value != 0xffffffff) {
@@ -306,7 +314,7 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
             result.resizable |= 1U << i;
         } else if (!saved[i] && !(snapshot->memory_probes & (1U << i))) {
             continue;
-        } else if (!function || !probeRegister(function, 0x10 + 4 * i, saved[i], high, wide,
+        } else if (!function || !probeRegister(function, snapshot, 0x10 + 4 * i, saved[i], high, wide,
                        0xffffffff, &low_mask, &high_mask)) {
             return FALSE;
         }
@@ -326,13 +334,18 @@ static BOOL readResources(const struct PciProbe* function, const struct PciBarSn
         ULONG mask;
 
         // Keep the expansion-ROM enable bit clear throughout sizing.
-        if (!function || !probeRegister(function, rom_offset, rom, 0, FALSE, 0xfffff800, &mask, NULL) ||
+        if (!function || !probeRegister(function, snapshot, rom_offset, rom, 0, FALSE, 0xfffff800, &mask, NULL) ||
             !decodeRomBar(rom, mask, &result.rom)) {
             return FALSE;
         }
     }
 
     if (function && !sameProbePower(function)) {
+        return FALSE;
+    }
+
+    if (function && snapshot->count == 2 &&
+        !checkBridgeForwarding(function->config, function->device, &snapshot->forwarding)) {
         return FALSE;
     }
 

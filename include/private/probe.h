@@ -38,11 +38,11 @@ static inline BOOL readBridgeForwarding(const struct PciConfig* config, ULONG de
         }
     }
 
-    // Keep only ISA Enable, VGA Enable and VGA 16-bit Decode. Other
-    // Bridge Control fields include status unrelated to forwarding.
+    // Secondary Bus Reset can hide children during discovery. Reject it
+    // before retaining ISA Enable, VGA Enable and VGA 16-bit Decode.
     ULONG control;
 
-    if (!readConfig(config, device, 0x3e, 2, &control) || control == 0xffff) {
+    if (!readConfig(config, device, 0x3e, 2, &control) || (control & 0x40)) {
         return FALSE;
     }
 
@@ -59,6 +59,14 @@ static inline BOOL sameForwarding(const struct PciForwarding* saved, const struc
     }
 
     return saved->io_control == current->io_control;
+}
+
+static inline BOOL checkBridgeForwarding(const struct PciConfig* config, ULONG device,
+    const struct PciForwarding* saved)
+{
+    struct PciForwarding current;
+
+    return readBridgeForwarding(config, device, &current) && sameForwarding(saved, &current);
 }
 
 // Read the original assignments while decoding is still in its firmware

@@ -388,10 +388,7 @@ static BOOL matchesAddress(const struct PciDevice* d, unsigned index, uint64_t v
 
 static BOOL sameBridge(const struct PciDevice* bridge)
 {
-    struct PciForwarding current;
-
-    return readBridgeForwarding(bridge->config, bridge->info.function.device, &current) &&
-        sameForwarding(&bridge->info.forwarding, &current);
+    return checkBridgeForwarding(bridge->config, bridge->info.function.device, &bridge->info.forwarding);
 }
 
 // A sibling bridge can also start forwarding the proposed address. During

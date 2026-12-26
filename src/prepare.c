@@ -160,7 +160,16 @@ static BOOL checkBridgeRequests(const struct PciCatalog* catalog, const struct P
 
             struct PciProbe probe = {.config = config, .device = slot};
 
-            if (!checkCatalogFunction(child) || !prepareCatalogProbe(child, &probe) || !checkCatalogFunction(child)) {
+            if (!checkCatalogFunction(child) || !prepareCatalogProbe(child, &probe)) {
+                return FALSE;
+            }
+
+            if ((child->info.function.header_type & 0x7f) == 1 &&
+                !checkBridgeForwarding(config, slot, &child->info.forwarding)) {
+                return FALSE;
+            }
+
+            if (!checkCatalogFunction(child)) {
                 return FALSE;
             }
         }
