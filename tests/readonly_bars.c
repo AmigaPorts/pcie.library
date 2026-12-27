@@ -8,6 +8,7 @@ static unsigned writes;
 static BOOL probe_xhci;
 static enum PciAddressResult zero;
 static ULONG change_on_map;
+static BOOL move_shpc, stale_shpc;
 static BOOL conflict, firmware;
 static unsigned change_after;
 static unsigned command_change_after;
@@ -126,7 +127,13 @@ BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
     (void)function;
     *supplied = firmware;
     if (firmware) {
-        *resources = (struct PciResources){.count = 6};
+        *resources = (struct PciResources){.count = snapshot->count};
+        if (registers[0] == 0x00011b36) {
+            // A stale 4 KiB assignment still fits the translated window.
+            ULONG mask = stale_shpc ? 0xfffff004 : 0xffffff04;
+            return decodeBar(snapshot->bars[0], snapshot->bars[1], mask, UINT32_MAX, &resources->bars[0]);
+        }
+
         if (registers[0] == 0xa1238086) {
             // Correct size but wrong decoder width for SBA.
             return decodeBar(snapshot->bars[0], snapshot->bars[1], 0xffffff04, UINT32_MAX, &resources->bars[0]) &&
@@ -163,11 +170,23 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
         return PCI_ADDRESS_MAPPED;
     }
 
+    if (registers[0] == 0x00011b36 && space == PCI_MEMORY64 &&
+        base == UINT64_C(0x180000000) && (size == 256 || size == 4096)) {
+        if (move_shpc) {
+            registers[0x48 / 4] = 0x5004;
+            registers[0x50 / 4] = 0x0c;
+        }
+
+        registers[2] ^= change_on_map;
+        *address = 0xfa000000;
+        return PCI_ADDRESS_MAPPED;
+    }
+
     if ((registers[0] == 0xa1218086 && space == PCI_MEMORY32 && base == 0xc0000000 && size == 0x4000) ||
         (registers[0] == 0xa1238086 && space == PCI_MEMORY64 && size == 256 &&
             (base == 0xc0000000 || base == UINT64_C(0x100000000))) ||
         (space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) &&
-            (size == 0x10000 || size == 0x1000)) ||
+            (size == 0x10000 || size == 0x4000 || size == 0x1000)) ||
         ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000)) {
         registers[2] ^= change_on_map;
         change_on_map = 0;
@@ -328,18 +347,116 @@ static BOOL checkBridge(unsigned scenario)
         device.resources.disabled_rom == 0xfffc0000;
 }
 
-static BOOL checkPchBar0(UWORD id, ULONG class_code, ULONG size, unsigned scenario)
+static BOOL checkShpcBridge(unsigned scenario)
+{
+    struct PciConfig config = {.last_bus = 1};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x1b36, .device_id = 1, .class_code = 0x060400, .header_type = 1},
+        .info.command = 0x103
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x06040000, 0);
+    registers[0] = 0x00011b36;
+    registers[1] = 0x100103;
+    registers[3] = 0x10000;
+    registers[4] = 0x80000004;
+    registers[5] = 1;
+    registers[6] = 0x10100;
+    registers[12] = 0;
+    registers[0x34 / 4] = 0x4c;
+    registers[0x4c / 4] = 0x01804805;
+    registers[0x48 / 4] = 0x4004;
+    registers[0x40 / 4] = 0x0c;
+    registers[0x100 / 4] = 0;
+    move_shpc = stale_shpc = FALSE;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            registers[0x34 / 4] = 0x48;
+            break;
+        case 2:
+            device.info.function.revision = 1;
+            registers[2] |= 1;
+            break;
+        case 3:
+            device.info.function.device_id = 2;
+            registers[0] = 0x00021b36;
+            break;
+        case 4:
+            registers[0x40 / 4] = 0x09;
+            break;
+        case 5:
+            registers[0x48 / 4] = 0x400c;
+            break;
+        case 6:
+            registers[0x40 / 4] = 0x440c;
+            break;
+        case 7:
+            registers[4] |= 8;
+            break;
+        case 8:
+            registers[4] |= 128;
+            break;
+        case 9:
+            registers[6] = 0x20100;
+            break;
+        case 10:
+            change_on_map = 1;
+            break;
+        case 11:
+            move_shpc = TRUE;
+            break;
+        case 12:
+            conflict = TRUE;
+            break;
+        case 13:
+            firmware = TRUE;
+            stale_shpc = TRUE;
+            break;
+        case 14:
+            registers[0x40 / 4] = 0x600c;
+            registers[0x60 / 4] = 0x10;
+            break;
+        case 15:
+            firmware = TRUE;
+            break;
+    }
+
+    if (!readBridgeForwarding(&config, 0, &device.info.forwarding)) {
+        return FALSE;
+    }
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario >= 2 && scenario <= 14) {
+        // Unknown layouts can remain pending. A malformed capability,
+        // stale mapping or conflict must fail discovery.
+        BOOL pending = scenario == 2 || scenario == 3 || scenario == 4 || scenario == 7;
+        return ready == pending && !device.resources_prepared && !writes;
+    }
+
+    const struct PciBar* bar = &device.resources.bars[0];
+    return ready && device.resources_prepared && !writes && !device.resources.resizable &&
+        device.board.base_address[0] == 0xfa000000 && bar->size == 256 &&
+        bar->mask == UINT64_C(0xffffffffffffff04) && bar->address == UINT64_C(0x180000000);
+}
+
+static BOOL checkFixedBar0(ULONG identity, ULONG class_revision, ULONG size, unsigned scenario)
 {
     struct PciConfig config = {0};
     struct PciDevice device = {
         .config = &config,
-        .info.function = {.vendor_id = 0x8086, .device_id = id, .class_code = class_code, .header_type = 0x80},
+        .info.function = {.vendor_id = identity & 65535, .device_id = identity >> 16,
+            .class_code = class_revision >> 8, .revision = class_revision & 255, .header_type = 0x80},
         .info.command = 6
     };
     struct PciCatalog catalog = {&device, &device, 1};
 
-    setup(class_code << 8, 0x80000011);
-    registers[0] = (ULONG)id << 16 | 0x8086;
+    setup(class_revision, 0x80000011);
+    registers[0] = identity;
     registers[3] = 0x00800000;
     registers[12] = 0;
     registers[0x100 / 4] = 0;
@@ -353,11 +470,11 @@ static BOOL checkPchBar0(UWORD id, ULONG class_code, ULONG size, unsigned scenar
             break;
         case 2:
             device.info.function.device_id = 0xa130;
-            registers[0] = 0xa1308086;
+            registers[0] = 0xa1300000 | device.info.function.vendor_id;
             break;
         case 3:
             device.info.function.class_code = 0x0c0320;
-            registers[2] = 0x0c032000;
+            registers[2] = 0x0c032000 | device.info.function.revision;
             break;
         case 4:
             registers[4] |= size / 2;
@@ -389,6 +506,10 @@ static BOOL checkPchBar0(UWORD id, ULONG class_code, ULONG size, unsigned scenar
         case 13:
             device.info.command = 0;
             registers[1] &= ~7U;
+            break;
+        case 14:
+            device.info.function.revision++;
+            registers[2]++;
             break;
     }
 
@@ -679,15 +800,27 @@ int main(void)
         }
     }
 
+    for (unsigned scenario = 0; scenario < 16; ++scenario) {
+        if (!checkShpcBridge(scenario)) {
+            return 200 + scenario;
+        }
+    }
+
     for (unsigned scenario = 0; scenario < 14; ++scenario) {
-        if (!checkPchBar0(0xa12f, 0x0c0330, 0x10000, scenario)) {
+        if (!checkFixedBar0(0xa12f8086, 0x0c033000, 0x10000, scenario)) {
             return 50 + scenario;
         }
 
-        if (!checkPchBar0(0xa131, 0x118000, 0x1000, scenario) ||
-            !checkPchBar0(0xa13a, 0x078000, 0x1000, scenario) ||
-            !checkPchBar0(0xa13b, 0x078000, 0x1000, scenario)) {
+        if (!checkFixedBar0(0xa1318086, 0x11800000, 0x1000, scenario) ||
+            !checkFixedBar0(0xa13a8086, 0x07800000, 0x1000, scenario) ||
+            !checkFixedBar0(0xa13b8086, 0x07800000, 0x1000, scenario)) {
             return 150 + scenario;
+        }
+    }
+
+    for (unsigned scenario = 0; scenario < 15; ++scenario) {
+        if (!checkFixedBar0(0x000d1b36, 0x0c033001, 0x4000, scenario)) {
+            return 220 + scenario;
         }
     }
 

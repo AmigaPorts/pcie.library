@@ -88,7 +88,8 @@ struct PciBarSnapshot {
     UBYTE skip_rom;
     UBYTE sata_layout;
     UBYTE pch_smbus;
-    ULONG pch_bar0_size;
+    UBYTE shpc;
+    ULONG fixed_bar0_size;
 };
 
 // Only a transport failure can be retried during recovery. A successful
@@ -122,12 +123,12 @@ ULONG pchSataMask(UBYTE layout, unsigned index);
 
 static inline uint64_t fixedBarMask(const struct PciBarSnapshot* snapshot, unsigned index)
 {
-    if (snapshot->pch_bar0_size && !index) {
+    if (snapshot->fixed_bar0_size && !index) {
         if (!(snapshot->bars[0] & 4)) {
-            return ~(snapshot->pch_bar0_size - 1U);
+            return ~(snapshot->fixed_bar0_size - 1U);
         }
 
-        return ~(uint64_t)(snapshot->pch_bar0_size - 1) | 4;
+        return ~(uint64_t)(snapshot->fixed_bar0_size - 1) | 4;
     }
 
     if (snapshot->pch_smbus && index == 4) {

@@ -1,15 +1,45 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
-// Intel 100 Series/C230 PCH-H, 332691-001EN PM_DATA_BAR, SMBMBAR,
-// SBA and sections 15.1.9-10 (MEI), 18.1.11 (xHCI), 20.1.12-13 (thermal).
-static ULONG pchBar0Size(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
+// Check the complete eight-byte SHPC capability on a conventional bridge.
+static BOOL readBridgeShpc(const struct PciConfig* config, ULONG slot, UBYTE* shpc)
+{
+    ULONG offset, available, express;
+
+    if (!readBarCapability(config, slot, 0x0c, &offset, &available) ||
+        (offset && (available < 8 || !readCapability(config, slot, 0x10, &express) || express))) {
+        return FALSE;
+    }
+
+    *shpc = offset;
+    return TRUE;
+}
+
+static ULONG fixedBar0Size(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
 {
     const struct PciFunction* function = &device->info.function;
-
     const ULONG* bars = snapshot->bars;
 
-    if (function->vendor_id != 0x8086 || snapshot->count != 6 || snapshot->shifts[0]) {
+    // QEMU's 31-slot hot-plug controller occupies the whole of BAR0.
+    if (snapshot->shpc) {
+        return 256;
+    }
+
+    if (snapshot->count != 6 || snapshot->shifts[0]) {
+        return 0;
+    }
+
+    // QEMU xHCI revision 1 puts the controller and MSI-X arrays in
+    // one 16 KiB register window. Other xHCI implementations can differ.
+    if (function->vendor_id == 0x1b36 && function->device_id == 0x000d &&
+        classRevision(function) == 0x0c033001 && (bars[0] & 15) == 4 &&
+        !bars[2] && !bars[3] && !bars[4] && !bars[5] && !snapshot->rom) {
+        return 0x4000;
+    }
+
+    // Intel 100 Series/C230 PCH-H, 332691-001EN PM_DATA_BAR, SMBMBAR,
+    // SBA and sections 15.1.9-10 (MEI), 18.1.11 (xHCI), 20.1.12-13 (thermal).
+    if (function->vendor_id != 0x8086) {
         return 0;
     }
 
@@ -56,13 +86,23 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return FALSE;
     }
 
+    // Only QEMU pci-bridge revision 0 has this verified layout. SHPC
+    // alone does not specify a BAR size on other bridges.
+    const ULONG* bars = snapshot->bars;
+    if (function->vendor_id == 0x1b36 && function->device_id == 1 &&
+        classRevision(function) == 0x06040000 && snapshot->count == 2 && !snapshot->rom &&
+        (bars[0] & 15) == 4 && ((bars[0] & ~15U) || bars[1]) && !snapshot->shifts[0]) {
+        if (!readBridgeShpc(device->config, slot, &snapshot->shpc)) {
+            return FALSE;
+        }
+    }
+
     // Keep both halves of an assigned BAR untouched before handoff.
     // On xHCI a sizing write can also set BAR write status in USBLEGCTLSTS.
-    const ULONG* bars = snapshot->bars;
-    ULONG size = pchBar0Size(device, snapshot);
+    ULONG size = fixedBar0Size(device, snapshot);
 
     if (size && ((bars[0] & ~15U) || ((bars[0] & 4) && bars[1]))) {
-        snapshot->pch_bar0_size = size;
+        snapshot->fixed_bar0_size = size;
         snapshot->memory_probes &= ~1U;
 
         if (function->device_id == 0xa123) {
@@ -139,6 +179,11 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
 {
     const struct PciConfig* config = function->config;
     ULONG slot = function->device, command;
+    UBYTE shpc;
+
+    if (saved->shpc && (!readBridgeShpc(config, slot, &shpc) || shpc != saved->shpc)) {
+        return FALSE;
+    }
 
     // Keep the assignments stable across SATAGC even on the final
     // publication check, when no subsequent probe will catch a move.
@@ -160,7 +205,7 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
 
     // Both firmware properties can agree on a stale size. Reject that
     // assignment before translating it, even if its base is unchanged.
-    ULONG size = pchBar0Size(device, saved);
+    ULONG size = fixedBar0Size(device, saved);
 
     if ((size && resources->bars[0].size != size) ||
         (saved->pch_smbus && resources->bars[4].mask != fixedBarMask(saved, 4))) {
@@ -532,7 +577,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
 
     // Validate the route even if all the bridge's remaining slots can
     // be left untouched and no downstream request check will follow.
-    if (snapshot.count == 2 && snapshot.probe_decode &&
+    if (snapshot.count == 2 && (snapshot.probe_decode || snapshot.shpc) &&
         !validBridgeBuses(config, slot, snapshot.forwarding.registers[0])) {
         return FALSE;
     }
@@ -576,7 +621,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if (snapshot.pch_bar0_size || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
+    if (snapshot.fixed_bar0_size || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
         if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
             return FALSE;
         }
