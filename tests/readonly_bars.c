@@ -10,6 +10,7 @@ static enum PciAddressResult zero;
 static ULONG change_on_map;
 static BOOL move_shpc, stale_shpc;
 static BOOL conflict, firmware;
+static ULONG sata_io_mask, sata_memory_mask;
 static unsigned change_after;
 static unsigned command_change_after;
 static unsigned move_after, move_register;
@@ -128,6 +129,11 @@ BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
     *supplied = firmware;
     if (firmware) {
         *resources = (struct PciResources){.count = snapshot->count};
+        if (registers[0] == 0x29228086) {
+            return decodeBar(snapshot->bars[4], 0, sata_io_mask, 0, &resources->bars[4]) &&
+                decodeBar(snapshot->bars[5], 0, sata_memory_mask, 0, &resources->bars[5]);
+        }
+
         if (registers[0] == 0x00011b36) {
             // A stale 4 KiB assignment still fits the translated window.
             ULONG mask = stale_shpc ? 0xfffff004 : 0xffffff04;
@@ -150,7 +156,7 @@ BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciD
     const struct PciResources* resources)
 {
     return catalog->first == device && resources->count == (device->info.function.header_type & 0x7f ? 2 : 6) &&
-        !(conflict && resources->bars[0].size);
+        !(conflict && (resources->bars[0].size || resources->bars[5].size));
 }
 
 enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpace space,
@@ -158,6 +164,22 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
 {
     (void)tree;
     (void)host;
+
+    if (registers[0] == 0x29228086 && base) {
+        if (space == PCI_IO && base == 0xd040 && size == 32) {
+            *address = 0xfe00d040;
+            return PCI_ADDRESS_MAPPED;
+        }
+
+        if (space == PCI_MEMORY32 && base == 0xc0000000 && (size == 4096 || size == 2048)) {
+            if (change_on_map) {
+                registers[change_on_map / 4] ^= change_on_map == 0x80 ? 0x800 : 1;
+            }
+
+            *address = 0xfa000000;
+            return PCI_ADDRESS_MAPPED;
+        }
+    }
 
     if (registers[0] == 0xa1028086 && size && (base || space == PCI_IO)) {
         mapped = TRUE;
@@ -729,6 +751,128 @@ static BOOL checkInactiveXhci(BOOL high)
     return valid;
 }
 
+static BOOL checkQemuSata(unsigned scenario, BOOL direct)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0x2922, .class_code = 0x010601,
+            .revision = 2, .header_type = 0x80},
+        .info.command = 0x107,
+        .info.has_subsystem = TRUE,
+        .info.subsystem_vendor = 0x1af4,
+        .info.subsystem_device = 0x1100
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x01060102, 0);
+    registers[0] = 0x29228086;
+    registers[1] = 0x100107;
+    registers[3] = 0x800000;
+    registers[4] = registers[7] = 0;
+    registers[8] = 0xd041;
+    registers[9] = 0xc0000000;
+    registers[0x2c / 4] = 0x11001af4;
+    registers[12] = 0;
+    registers[0x34 / 4] = 0x80;
+    registers[0x80 / 4] = 0x80a805;
+    registers[0xa8 / 4] = 0x100012;
+    registers[0xac / 4] = 0x48;
+    registers[0x100 / 4] = 0;
+    sata_io_mask = 0xffffffe1;
+    sata_memory_mask = 0xfffff000;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            firmware = TRUE;
+            break;
+        case 2:
+            device.info.subsystem_vendor = 0x8086;
+            registers[0x2c / 4] = 0x11008086;
+            break;
+        case 3:
+            device.info.function.revision = 3;
+            registers[2] |= 1;
+            break;
+        case 4:
+            registers[0x80 / 4] = 0x800005;
+            break;
+        case 5:
+            registers[0xac / 4] = 0x28;
+            break;
+        case 6:
+            registers[4] = 0x81000000;
+            break;
+        case 7:
+            registers[8] = 1;
+            break;
+        case 8:
+            registers[9] = 0;
+            break;
+        case 9:
+            zero = PCI_ADDRESS_MAPPED;
+            break;
+        case 10:
+            registers[0x2c / 4] ^= 1;
+            break;
+        case 11:
+            registers[0xa8 / 4] |= 0xac00;
+            break;
+        case 12:
+            registers[8] |= 4;
+            break;
+        case 13:
+            registers[9] |= 0x800;
+            break;
+        case 14:
+            conflict = TRUE;
+            break;
+        case 15:
+            change_on_map = 0x2c;
+            break;
+        case 16:
+            change_on_map = 0xac;
+            break;
+        case 17:
+            // Move the unmodified capability from 0xa8 to 0xa0.
+            registers[0xa0 / 4] = registers[0xa8 / 4];
+            registers[0xa4 / 4] = registers[0xac / 4];
+            change_on_map = 0x80;
+            break;
+        case 18:
+            firmware = TRUE;
+            sata_io_mask = 0xffe1;
+            break;
+        case 19:
+            firmware = TRUE;
+            sata_memory_mask = 0xfffff800;
+            break;
+        case 20:
+            device.info.command = 0x100;
+            registers[1] = 0x100100;
+            break;
+    }
+
+    BOOL ready = direct ? prepareAssignedDevice(&config, &catalog, &catalog, &device.board) :
+                          prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario >= 2) {
+        // Other layouts and idle endpoints still need normal sizing.
+        if (scenario < 9 || scenario == 20) {
+            return ready && !device.resources_prepared && !writes &&
+                !device.resources.bars[4].mask && !device.resources.bars[5].mask;
+        }
+
+        return ready == (scenario == 9) && !device.resources_prepared && !writes;
+    }
+
+    const struct PciBar* bars = device.resources.bars;
+    return ready && device.resources_prepared && !writes && registers[1] == 0x100107 &&
+        bars[4].size == 32 && bars[4].mask == 0xffffffe1 && device.board.base_address[4] == 0xfe00d040 &&
+        bars[5].size == 4096 && bars[5].mask == 0xfffff000 && device.board.base_address[5] == 0xfa000000;
+}
+
 // Synthetic assignments aligned for every valid MSS and ASSEL value.
 static void setupPchSata(ULONG control, ULONG command)
 {
@@ -947,6 +1091,12 @@ int main(void)
 
     if (!checkInactiveXhci(FALSE) || !checkInactiveXhci(TRUE)) {
         return 130;
+    }
+
+    for (unsigned scenario = 0; scenario < 21; ++scenario) {
+        if (!checkQemuSata(scenario, FALSE) || (scenario < 2 && !checkQemuSata(scenario, TRUE))) {
+            return 235 + scenario;
+        }
     }
 
     for (unsigned control = 0; control < 32; ++control) {

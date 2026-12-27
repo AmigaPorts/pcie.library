@@ -262,6 +262,7 @@ BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, st
     snapshot->memory_probes = 0;
     snapshot->skip_rom = FALSE;
     snapshot->sata_layout = 0;
+    snapshot->qemu_sata = 0;
     snapshot->fixed_bar0_size = 0;
     snapshot->bridge_cap = 0;
     snapshot->express = 0;

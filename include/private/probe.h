@@ -87,6 +87,8 @@ struct PciBarSnapshot {
     // Retain a disabled ROM's register for revalidation without sizing it.
     UBYTE skip_rom;
     UBYTE sata_layout;
+    // SATA capability identifying QEMU's ICH9 index/data pair.
+    UBYTE qemu_sata;
     UBYTE pch_smbus;
     // Capability offsets used to identify a fixed bridge BAR0 layout.
     UBYTE bridge_cap, express;
@@ -134,6 +136,16 @@ static inline uint64_t fixedBarMask(const struct PciBarSnapshot* snapshot, unsig
 
     if (snapshot->pch_smbus && index == 4) {
         return 0xffe1;
+    }
+
+    if (snapshot->qemu_sata) {
+        if (index == 4) {
+            return 0xffffffe1;
+        }
+
+        if (index == 5) {
+            return 0xfffff000;
+        }
     }
 
     return snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, index) : 0;

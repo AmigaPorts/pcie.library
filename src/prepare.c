@@ -108,6 +108,34 @@ static ULONG fixedBar0Size(const struct PciDevice* device, const struct PciBarSn
     return 0;
 }
 
+// QEMU uses the real Intel device ID. Check the emulated subsystem
+// and SATA 1.0 index/data pair at BAR4 + 16 before using its BAR masks.
+static BOOL readQemuSata(const struct PciConfig* config, ULONG slot, UBYTE* capability)
+{
+    ULONG subsystem, offset, available, revision, location;
+
+    if (!readConfig(config, slot, 0x2c, 4, &subsystem) || subsystem != 0x11001af4 ||
+        !readBarCapability(config, slot, 0x12, &offset, &available)) {
+        return FALSE;
+    }
+
+    *capability = 0;
+    if (!offset) {
+        return TRUE;
+    }
+
+    if (available < 8 || !readConfig(config, slot, offset + 2, 1, &revision) ||
+        !readConfig(config, slot, offset + 4, 4, &location)) {
+        return FALSE;
+    }
+
+    if (revision == 0x10 && location == 0x48) {
+        *capability = offset;
+    }
+
+    return TRUE;
+}
+
 BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* snapshot)
 {
     const struct PciFunction* function = &device->info.function;
@@ -148,6 +176,26 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
 
         if (!snapshot->memory_probes && !snapshot->rom) {
             snapshot->probe_decode &= ~2U;
+        }
+
+        return TRUE;
+    }
+
+    // QEMU ICH9 AHCI revision 2 has a 32-byte port BAR with a 32-bit
+    // decoder and a 4 KiB ABAR. Keep the usual checks for zero slots.
+    if (function->vendor_id == 0x8086 && function->device_id == 0x2922 &&
+        classRevision(function) == 0x01060102 && (device->info.command & 7) && device->info.has_subsystem &&
+        device->info.subsystem_vendor == 0x1af4 && device->info.subsystem_device == 0x1100 &&
+        snapshot->count == 6 && !snapshot->rom && !snapshot->shifts[5] &&
+        !bars[0] && !bars[1] && !bars[2] && !bars[3] && (bars[4] & 3) == 1 &&
+        (bars[4] & ~3U) && bars[5] && !(bars[5] & 15)) {
+        if (!readQemuSata(device->config, slot, &snapshot->qemu_sata)) {
+            return FALSE;
+        }
+
+        if (snapshot->qemu_sata) {
+            snapshot->memory_probes &= ~(1U << 5);
+            snapshot->probe_decode &= ~1U;
         }
 
         return TRUE;
@@ -215,10 +263,14 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
 {
     const struct PciConfig* config = function->config;
     ULONG slot = function->device, command;
-    UBYTE bridge_cap, express;
+    UBYTE bridge_cap, express, sata;
 
     if (saved->bridge_cap && (!readBridgeLayout(config, slot, function->identity >> 16,
         &bridge_cap, &express) || bridge_cap != saved->bridge_cap || express != saved->express)) {
+        return FALSE;
+    }
+
+    if (saved->qemu_sata && (!readQemuSata(config, slot, &sata) || sata != saved->qemu_sata)) {
         return FALSE;
     }
 
@@ -251,7 +303,7 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
 
     unsigned resizable = 0;
     for (unsigned i = 0; i < saved->count; ++i) {
-        ULONG mask = saved->sata_layout ? pchSataMask(saved->sata_layout, i) : 0;
+        uint64_t mask = saved->sata_layout || saved->qemu_sata ? fixedBarMask(saved, i) : 0;
         if (mask && resources->bars[i].mask != mask) {
             return FALSE;
         }
@@ -658,7 +710,8 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if (snapshot.fixed_bar0_size || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
+    if (snapshot.fixed_bar0_size || snapshot.qemu_sata || !allow_probe ||
+        (snapshot.count == 2 && !device->resources.count)) {
         if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
             return FALSE;
         }
