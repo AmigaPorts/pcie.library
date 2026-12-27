@@ -1,13 +1,32 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
-static BOOL hasPchXhciBar(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
+// Intel 100 Series/C230 PCH-H, 332691-001EN sections 15.1.9-10 (MEI),
+// 18.1.11 (xHCI) and 20.1.12-13 (thermal). All use a non-prefetchable
+// 64-bit BAR at offset 0x10 with a fixed register window.
+static ULONG pchBar0Size(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
 {
     const struct PciFunction* function = &device->info.function;
 
-    return function->vendor_id == 0x8086 && function->device_id == 0xa12f &&
-        function->class_code == 0x0c0330 && snapshot->count == 6 &&
-        !snapshot->shifts[0] && (snapshot->bars[0] & 15) == 4;
+    if (function->vendor_id != 0x8086 || snapshot->count != 6 || snapshot->shifts[0] ||
+        (snapshot->bars[0] & 15) != 4) {
+        return 0;
+    }
+
+    if (function->device_id == 0xa12f && function->class_code == 0x0c0330) {
+        return 0x10000;
+    }
+
+    if ((function->device >> 8) != device->config->first_bus) {
+        return 0;
+    }
+
+    if ((function->device_id == 0xa131 && function->class_code == 0x118000) ||
+        ((function->device_id == 0xa13a || function->device_id == 0xa13b) && function->class_code == 0x078000)) {
+        return 0x1000;
+    }
+
+    return 0;
 }
 
 BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* snapshot)
@@ -19,12 +38,13 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return FALSE;
     }
 
-    // A sizing write can set BAR write status in USBLEGCTLSTS before
-    // driver handoff. Keep both halves of an assigned MBAR untouched
-    // even when other slots still need probing.
+    // Keep both halves of an assigned BAR untouched before handoff.
+    // On xHCI a sizing write can also set BAR write status in USBLEGCTLSTS.
     const ULONG* bars = snapshot->bars;
-    if (hasPchXhciBar(device, snapshot) && ((bars[0] & ~15U) || bars[1])) {
-        snapshot->pch_xhci = TRUE;
+    ULONG size = pchBar0Size(device, snapshot);
+
+    if (size && ((bars[0] & ~15U) || bars[1])) {
+        snapshot->pch_bar0_size = size;
         snapshot->memory_probes &= ~1U;
         if (!snapshot->memory_probes && !snapshot->rom) {
             snapshot->probe_decode &= ~2U;
@@ -116,7 +136,9 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
 
     // Both firmware properties can agree on a stale size. Reject that
     // assignment before translating it, even if its base is unchanged.
-    if (hasPchXhciBar(device, saved) && resources->bars[0].size != PCH_XHCI_SIZE) {
+    ULONG size = pchBar0Size(device, saved);
+
+    if (size && resources->bars[0].size != size) {
         return FALSE;
     }
 
@@ -529,7 +551,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if (snapshot.pch_xhci || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
+    if (snapshot.pch_bar0_size || !allow_probe || (snapshot.count == 2 && !device->resources.count)) {
         if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
             return FALSE;
         }

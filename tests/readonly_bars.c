@@ -137,7 +137,7 @@ BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciD
     const struct PciResources* resources)
 {
     return catalog->first == device && resources->count == (device->info.function.header_type & 0x7f ? 2 : 6) &&
-        !(conflict && resources->bars[0].size == 0x10000);
+        !(conflict && resources->bars[0].size);
 }
 
 enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpace space,
@@ -152,7 +152,8 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
         return PCI_ADDRESS_MAPPED;
     }
 
-    if ((space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) && size == 0x10000) ||
+    if ((space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) &&
+            (size == 0x10000 || size == 0x1000)) ||
         ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000)) {
         registers[2] ^= change_on_map;
         change_on_map = 0;
@@ -312,18 +313,18 @@ static BOOL checkBridge(unsigned scenario)
         device.resources.disabled_rom == 0xfffc0000;
 }
 
-static BOOL checkPchXhci(unsigned scenario)
+static BOOL checkPchBar0(UWORD id, ULONG class_code, ULONG size, unsigned scenario)
 {
     struct PciConfig config = {0};
     struct PciDevice device = {
         .config = &config,
-        .info.function = {.vendor_id = 0x8086, .device_id = 0xa12f, .class_code = 0x0c0330, .header_type = 0x80},
+        .info.function = {.vendor_id = 0x8086, .device_id = id, .class_code = class_code, .header_type = 0x80},
         .info.command = 6
     };
     struct PciCatalog catalog = {&device, &device, 1};
 
-    setup(0x0c033000, 0x80000011);
-    registers[0] = 0xa12f8086;
+    setup(class_code << 8, 0x80000011);
+    registers[0] = (ULONG)id << 16 | 0x8086;
     registers[3] = 0x00800000;
     registers[12] = 0;
     registers[0x100 / 4] = 0;
@@ -336,15 +337,15 @@ static BOOL checkPchXhci(unsigned scenario)
             registers[5] = 1;
             break;
         case 2:
-            device.info.function.device_id++;
-            registers[0] += 0x10000;
+            device.info.function.device_id = 0xa130;
+            registers[0] = 0xa1308086;
             break;
         case 3:
             device.info.function.class_code = 0x0c0320;
             registers[2] = 0x0c032000;
             break;
         case 4:
-            registers[4] |= 0x8000;
+            registers[4] |= size / 2;
             break;
         case 5:
             registers[4] = 4;
@@ -383,8 +384,8 @@ static BOOL checkPchXhci(unsigned scenario)
 
     const struct PciBar* bar = &device.resources.bars[0];
     return ready && device.resources_prepared && !writes && !device.resources.resizable &&
-        device.board.base_address[0] == 0xfa000000 && bar->size == 0x10000 &&
-        bar->mask == UINT64_C(0xffffffffffff0004) &&
+        device.board.base_address[0] == 0xfa000000 && bar->size == size &&
+        bar->mask == (~(uint64_t)(size - 1) | 4) &&
         bar->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000);
 }
 
@@ -603,8 +604,14 @@ int main(void)
     }
 
     for (unsigned scenario = 0; scenario < 14; ++scenario) {
-        if (!checkPchXhci(scenario)) {
+        if (!checkPchBar0(0xa12f, 0x0c0330, 0x10000, scenario)) {
             return 50 + scenario;
+        }
+
+        if (!checkPchBar0(0xa131, 0x118000, 0x1000, scenario) ||
+            !checkPchBar0(0xa13a, 0x078000, 0x1000, scenario) ||
+            !checkPchBar0(0xa13b, 0x078000, 0x1000, scenario)) {
+            return 150 + scenario;
         }
     }
 

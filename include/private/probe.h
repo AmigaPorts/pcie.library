@@ -87,7 +87,7 @@ struct PciBarSnapshot {
     // Retain a disabled ROM's register for revalidation without sizing it.
     UBYTE skip_rom;
     UBYTE sata_layout;
-    UBYTE pch_xhci;
+    ULONG pch_bar0_size;
 };
 
 // Only a transport failure can be retried during recovery. A successful
@@ -119,14 +119,10 @@ static inline BOOL sameSataLayout(const struct PciConfig* config, ULONG device, 
 
 ULONG pchSataMask(UBYTE layout, unsigned index);
 
-// Intel 100 Series/C230 PCH-H, 332691-001EN section 18.1.11.
-// The xHCI MBAR implements address bits 63:16.
-#define PCH_XHCI_SIZE 0x10000U
-
 static inline uint64_t fixedBarMask(const struct PciBarSnapshot* snapshot, unsigned index)
 {
-    if (snapshot->pch_xhci && !index) {
-        return ~(uint64_t)(PCH_XHCI_SIZE - 1) | 4;
+    if (snapshot->pch_bar0_size && !index) {
+        return ~(uint64_t)(snapshot->pch_bar0_size - 1) | 4;
     }
 
     return snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, index) : 0;
