@@ -88,7 +88,8 @@ struct PciBarSnapshot {
     UBYTE skip_rom;
     UBYTE sata_layout;
     UBYTE pch_smbus;
-    UBYTE shpc;
+    // Capability offsets used to identify a fixed bridge BAR0 layout.
+    UBYTE bridge_cap, express;
     ULONG fixed_bar0_size;
 };
 

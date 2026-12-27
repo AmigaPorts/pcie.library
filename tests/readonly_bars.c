@@ -170,6 +170,21 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
         return PCI_ADDRESS_MAPPED;
     }
 
+    if ((registers[0] == 0x000c1b36 && space == PCI_MEMORY32 && base == 0xc0000000 && size == 4096) ||
+        (registers[0] == 0x000e1b36 && space == PCI_MEMORY64 && base == UINT64_C(0x180000000) && size == 256)) {
+        if (change_on_map == 0x34) {
+            registers[0x34 / 4] = 0x60;
+        } else if (change_on_map == 0x54) {
+            registers[0x54 / 4] = 0x00724810;
+            registers[0x48 / 4] = 0x0c;
+        } else if (change_on_map == 0x50) {
+            registers[0x50 / 4] = 0x900;
+        }
+
+        *address = 0xfa000000;
+        return PCI_ADDRESS_MAPPED;
+    }
+
     if (registers[0] == 0x00011b36 && space == PCI_MEMORY64 &&
         base == UINT64_C(0x180000000) && (size == 256 || size == 4096)) {
         if (move_shpc) {
@@ -442,6 +457,98 @@ static BOOL checkShpcBridge(unsigned scenario)
     return ready && device.resources_prepared && !writes && !device.resources.resizable &&
         device.board.base_address[0] == 0xfa000000 && bar->size == 256 &&
         bar->mask == UINT64_C(0xffffffffffffff04) && bar->address == UINT64_C(0x180000000);
+}
+
+static BOOL checkExpressBridge(BOOL root, unsigned scenario)
+{
+    struct PciConfig config = {.last_bus = 1};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x1b36, .device_id = root ? 0x000c : 0x000e,
+            .class_code = 0x060400, .header_type = 1},
+        .info.command = 0x103
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x06040000, 0);
+    registers[0] = root ? 0x000c1b36 : 0x000e1b36;
+    registers[1] = 0x100103;
+    registers[3] = 0x10000;
+    registers[4] = root ? 0xc0000000 : 0x80000004;
+    registers[5] = root ? 0 : 1;
+    registers[6] = 0x10100;
+    registers[12] = 0;
+    registers[0x34 / 4] = 0x54;
+    registers[0x54 / 4] = root ? 0x01424810 : 0x00724010;
+    registers[0x48 / 4] = 0x4011;
+    registers[0x4c / 4] = 0;
+    registers[0x50 / 4] = 0x800;
+    registers[0x40 / 4] = root ? 0x0d : 0x0c;
+    registers[0x100 / 4] = 0;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            registers[0x54 / 4] ^= 0x00300000;
+            break;
+        case 2:
+            device.info.function.revision = 1;
+            registers[2] |= 1;
+            break;
+        case 3:
+            registers[0x54 / 4] &= ~0xff00U;
+            break;
+        case 4:
+            registers[0x54 / 4] = (registers[0x54 / 4] & ~0xff00U) | 0x5800;
+            registers[0x58 / 4] = root ? 0x4809 : 0x4009;
+            break;
+        case 5:
+            registers[0x40 / 4] = root ? 0x0c : 0x440c;
+            break;
+        case 6:
+            registers[6] = 0x20100;
+            break;
+        case 7:
+            conflict = TRUE;
+            break;
+        case 8:
+            registers[4] |= 128;
+            break;
+        case 9:
+            // Move the PCIe capability during translation.
+            registers[0x60 / 4] = registers[0x54 / 4];
+            change_on_map = 0x34;
+            break;
+        case 10:
+            // Change the pending bit array or SHPC chain after sizing.
+            change_on_map = root ? 0x50 : 0x54;
+            break;
+        case 11:
+            registers[0x48 / 4] |= 0x10000;
+            break;
+        case 12:
+            registers[0x4c / 4] = 8;
+            break;
+        case 13:
+            registers[0x50 / 4] |= 1;
+            break;
+    }
+
+    if (!readBridgeForwarding(&config, 0, &device.info.forwarding)) {
+        return FALSE;
+    }
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario) {
+        return ready == (scenario == 2) && !device.resources_prepared && !writes;
+    }
+
+    const struct PciBar* bar = &device.resources.bars[0];
+    return ready && device.resources_prepared && !writes && !device.resources.resizable &&
+        device.board.base_address[0] == 0xfa000000 && bar->size == (root ? 4096 : 256) &&
+        bar->mask == (root ? 0xfffff000 : UINT64_C(0xffffffffffffff04)) &&
+        bar->address == (root ? 0xc0000000 : UINT64_C(0x180000000));
 }
 
 static BOOL checkFixedBar0(ULONG identity, ULONG class_revision, ULONG size, unsigned scenario)
@@ -803,6 +910,12 @@ int main(void)
     for (unsigned scenario = 0; scenario < 16; ++scenario) {
         if (!checkShpcBridge(scenario)) {
             return 200 + scenario;
+        }
+    }
+
+    for (unsigned scenario = 0; scenario < 14; ++scenario) {
+        if (!checkExpressBridge(TRUE, scenario) || (scenario < 11 && !checkExpressBridge(FALSE, scenario))) {
+            return 180 + scenario;
         }
     }
 

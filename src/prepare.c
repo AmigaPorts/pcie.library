@@ -1,17 +1,49 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
-// Check the complete eight-byte SHPC capability on a conventional bridge.
-static BOOL readBridgeShpc(const struct PciConfig* config, ULONG slot, UBYTE* shpc)
+// The QEMU root port puts its MSI-X table and pending bits in BAR0.
+// Both PCI bridges use BAR0 for the 31-slot hot-plug controller instead.
+static BOOL readBridgeLayout(const struct PciConfig* config, ULONG slot, ULONG id,
+    UBYTE* bridge_cap, UBYTE* express)
 {
-    ULONG offset, available, express;
+    ULONG shpc, available, offset, flags;
 
-    if (!readBarCapability(config, slot, 0x0c, &offset, &available) ||
-        (offset && (available < 8 || !readCapability(config, slot, 0x10, &express) || express))) {
+    if (!readBarCapability(config, slot, 0x0c, &shpc, &available) || (shpc && available < 8)) {
         return FALSE;
     }
 
-    *shpc = offset;
+    *bridge_cap = shpc;
+    if (id == 1 && !shpc) {
+        *express = 0;
+        return TRUE;
+    }
+
+    if (!readBarCapability(config, slot, 0x10, &offset, &available)) {
+        return FALSE;
+    }
+
+    *express = offset;
+    if (id == 1) {
+        return !offset;
+    }
+
+    // PCI Express v2, Root Port or PCI Express to PCI/PCI-X Bridge.
+    if (!offset || available < 12 || !readConfig(config, slot, offset + 2, 2, &flags)) {
+        return FALSE;
+    }
+
+    if (id == 0x000e) {
+        return shpc && (flags & 255) == 0x72;
+    }
+
+    struct PciMsix msix;
+    if (id != 0x000c || shpc || (flags & 255) != 0x42 || !readMsixCapability(config, slot, &msix) ||
+        !msix.offset || msix.vectors != 1 || msix.table_bar || msix.table_offset ||
+        msix.pending_bar || msix.pending_offset != 0x800) {
+        return FALSE;
+    }
+
+    *bridge_cap = msix.offset;
     return TRUE;
 }
 
@@ -20,9 +52,8 @@ static ULONG fixedBar0Size(const struct PciDevice* device, const struct PciBarSn
     const struct PciFunction* function = &device->info.function;
     const ULONG* bars = snapshot->bars;
 
-    // QEMU's 31-slot hot-plug controller occupies the whole of BAR0.
-    if (snapshot->shpc) {
-        return 256;
+    if (snapshot->bridge_cap) {
+        return function->device_id == 0x000c ? 4096 : 256;
     }
 
     if (snapshot->count != 6 || snapshot->shifts[0]) {
@@ -86,13 +117,18 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return FALSE;
     }
 
-    // Only QEMU pci-bridge revision 0 has this verified layout. SHPC
-    // alone does not specify a BAR size on other bridges.
+    // Only these revision 0 models have verified sizes. Neither SHPC
+    // nor MSI-X specifies the full size of a bridge BAR.
     const ULONG* bars = snapshot->bars;
-    if (function->vendor_id == 0x1b36 && function->device_id == 1 &&
-        classRevision(function) == 0x06040000 && snapshot->count == 2 && !snapshot->rom &&
-        (bars[0] & 15) == 4 && ((bars[0] & ~15U) || bars[1]) && !snapshot->shifts[0]) {
-        if (!readBridgeShpc(device->config, slot, &snapshot->shpc)) {
+    if (function->vendor_id == 0x1b36 && classRevision(function) == 0x06040000 &&
+        snapshot->count == 2 && !snapshot->rom && !snapshot->shifts[0]) {
+        ULONG id = function->device_id;
+        BOOL root = id == 0x000c && bars[0] && !(bars[0] & 15) && !bars[1];
+        BOOL bridge = (id == 1 || id == 0x000e) && (bars[0] & 15) == 4 &&
+            ((bars[0] & ~15U) || bars[1]);
+
+        if ((root || bridge) && !readBridgeLayout(device->config, slot, id,
+            &snapshot->bridge_cap, &snapshot->express)) {
             return FALSE;
         }
     }
@@ -179,9 +215,10 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
 {
     const struct PciConfig* config = function->config;
     ULONG slot = function->device, command;
-    UBYTE shpc;
+    UBYTE bridge_cap, express;
 
-    if (saved->shpc && (!readBridgeShpc(config, slot, &shpc) || shpc != saved->shpc)) {
+    if (saved->bridge_cap && (!readBridgeLayout(config, slot, function->identity >> 16,
+        &bridge_cap, &express) || bridge_cap != saved->bridge_cap || express != saved->express)) {
         return FALSE;
     }
 
@@ -577,7 +614,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
 
     // Validate the route even if all the bridge's remaining slots can
     // be left untouched and no downstream request check will follow.
-    if (snapshot.count == 2 && (snapshot.probe_decode || snapshot.shpc) &&
+    if (snapshot.count == 2 && (snapshot.probe_decode || snapshot.bridge_cap) &&
         !validBridgeBuses(config, slot, snapshot.forwarding.registers[0])) {
         return FALSE;
     }
