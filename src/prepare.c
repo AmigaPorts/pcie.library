@@ -108,14 +108,21 @@ static ULONG fixedBar0Size(const struct PciDevice* device, const struct PciBarSn
     return 0;
 }
 
-// QEMU uses the real Intel device ID. Check the emulated subsystem
-// and SATA 1.0 index/data pair at BAR4 + 16 before using its BAR masks.
+// Both ICH9 functions use real Intel device IDs. Check the emulated
+// subsystem before using model-specific masks and again after translation.
+static BOOL sameQemuSubsystem(const struct PciConfig* config, ULONG slot)
+{
+    ULONG subsystem;
+
+    return readConfig(config, slot, 0x2c, 4, &subsystem) && subsystem == 0x11001af4;
+}
+
+// Check the SATA 1.0 index/data pair at BAR4 + 16.
 static BOOL readQemuSata(const struct PciConfig* config, ULONG slot, UBYTE* capability)
 {
-    ULONG subsystem, offset, available, revision, location;
+    ULONG offset, available, revision, location;
 
-    if (!readConfig(config, slot, 0x2c, 4, &subsystem) || subsystem != 0x11001af4 ||
-        !readBarCapability(config, slot, 0x12, &offset, &available)) {
+    if (!readBarCapability(config, slot, 0x12, &offset, &available)) {
         return FALSE;
     }
 
@@ -181,24 +188,34 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
         return TRUE;
     }
 
-    // QEMU ICH9 AHCI revision 2 has a 32-byte port BAR with a 32-bit
-    // decoder and a 4 KiB ABAR. Keep the usual checks for zero slots.
-    if (function->vendor_id == 0x8086 && function->device_id == 0x2922 &&
-        classRevision(function) == 0x01060102 && (device->info.command & 7) && device->info.has_subsystem &&
+    // QEMU ICH9 revision 2 has a 32-bit I/O decoder at BAR4 on
+    // both functions. Keep the usual checks for unassigned slots.
+    if (function->vendor_id == 0x8086 && (device->info.command & 7) && device->info.has_subsystem &&
         device->info.subsystem_vendor == 0x1af4 && device->info.subsystem_device == 0x1100 &&
         snapshot->count == 6 && !snapshot->rom && !snapshot->shifts[5] &&
-        !bars[0] && !bars[1] && !bars[2] && !bars[3] && (bars[4] & 3) == 1 &&
-        (bars[4] & ~3U) && bars[5] && !(bars[5] & 15)) {
-        if (!readQemuSata(device->config, slot, &snapshot->qemu_sata)) {
-            return FALSE;
-        }
+        !bars[0] && !bars[1] && !bars[2] && !bars[3] && (bars[4] & ~3U) && (bars[4] & 3) == 1) {
+        if (function->device_id == 0x2930 && classRevision(function) == 0x0c050002 && !bars[5] &&
+            !snapshot->shifts[0] && !snapshot->shifts[1] && !snapshot->shifts[2] && !snapshot->shifts[3]) {
+            // PM SMBus exposes one 64-byte port range.
+            if (!sameQemuSubsystem(device->config, slot)) {
+                return FALSE;
+            }
 
-        if (snapshot->qemu_sata) {
-            snapshot->memory_probes &= ~(1U << 5);
+            snapshot->qemu_smbus = TRUE;
             snapshot->probe_decode &= ~1U;
-        }
+        } else if (function->device_id == 0x2922 && classRevision(function) == 0x01060102 &&
+            bars[5] && !(bars[5] & 15)) {
+            // AHCI exposes a 32-byte port range and a 4 KiB ABAR.
+            if (!sameQemuSubsystem(device->config, slot) ||
+                !readQemuSata(device->config, slot, &snapshot->qemu_sata)) {
+                return FALSE;
+            }
 
-        return TRUE;
+            if (snapshot->qemu_sata) {
+                snapshot->memory_probes &= ~(1U << 5);
+                snapshot->probe_decode &= ~1U;
+            }
+        }
     }
 
     // Restrict the PCH-H layout to the integrated AHCI function with
@@ -270,6 +287,10 @@ static BOOL sameConfiguration(const struct PciProbe* function, const struct PciB
         return FALSE;
     }
 
+    if ((saved->qemu_sata || saved->qemu_smbus) && !sameQemuSubsystem(config, slot)) {
+        return FALSE;
+    }
+
     if (saved->qemu_sata && (!readQemuSata(config, slot, &sata) || sata != saved->qemu_sata)) {
         return FALSE;
     }
@@ -297,7 +318,7 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
     ULONG size = fixedBar0Size(device, saved);
 
     if ((size && resources->bars[0].size != size) ||
-        (saved->pch_smbus && resources->bars[4].mask != fixedBarMask(saved, 4))) {
+        ((saved->pch_smbus || saved->qemu_smbus) && resources->bars[4].mask != fixedBarMask(saved, 4))) {
         return FALSE;
     }
 
@@ -710,7 +731,7 @@ static BOOL prepareDevice(APTR tree_base, APTR bridge, struct PciCatalog* catalo
         }
     }
 
-    if (snapshot.fixed_bar0_size || snapshot.qemu_sata || !allow_probe ||
+    if (snapshot.fixed_bar0_size || snapshot.qemu_sata || snapshot.qemu_smbus || !allow_probe ||
         (snapshot.count == 2 && !device->resources.count)) {
         if (!planReadOnly(tree_base, bridge, catalog, device, &snapshot, &resources)) {
             return FALSE;

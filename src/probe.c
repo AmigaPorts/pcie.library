@@ -267,6 +267,7 @@ BOOL snapshotBars(const struct PciConfig* config, ULONG device, ULONG header, st
     snapshot->bridge_cap = 0;
     snapshot->express = 0;
     snapshot->pch_smbus = FALSE;
+    snapshot->qemu_smbus = FALSE;
     unsigned memory = 0;
 
     for (unsigned i = 0; i < count; ++i) {

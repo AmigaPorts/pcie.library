@@ -89,7 +89,7 @@ struct PciBarSnapshot {
     UBYTE sata_layout;
     // SATA capability identifying QEMU's ICH9 index/data pair.
     UBYTE qemu_sata;
-    UBYTE pch_smbus;
+    UBYTE pch_smbus, qemu_smbus;
     // Capability offsets used to identify a fixed bridge BAR0 layout.
     UBYTE bridge_cap, express;
     ULONG fixed_bar0_size;
@@ -136,6 +136,10 @@ static inline uint64_t fixedBarMask(const struct PciBarSnapshot* snapshot, unsig
 
     if (snapshot->pch_smbus && index == 4) {
         return 0xffe1;
+    }
+
+    if (snapshot->qemu_smbus && index == 4) {
+        return 0xffffffc1;
     }
 
     if (snapshot->qemu_sata) {

@@ -10,7 +10,7 @@ static enum PciAddressResult zero;
 static ULONG change_on_map;
 static BOOL move_shpc, stale_shpc;
 static BOOL conflict, firmware;
-static ULONG sata_io_mask, sata_memory_mask;
+static ULONG io_mask, sata_memory_mask;
 static unsigned change_after;
 static unsigned command_change_after;
 static unsigned move_after, move_register;
@@ -129,8 +129,12 @@ BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
     *supplied = firmware;
     if (firmware) {
         *resources = (struct PciResources){.count = snapshot->count};
+        if (registers[0] == 0x29308086) {
+            return decodeBar(snapshot->bars[4], 0, io_mask, 0, &resources->bars[4]);
+        }
+
         if (registers[0] == 0x29228086) {
-            return decodeBar(snapshot->bars[4], 0, sata_io_mask, 0, &resources->bars[4]) &&
+            return decodeBar(snapshot->bars[4], 0, io_mask, 0, &resources->bars[4]) &&
                 decodeBar(snapshot->bars[5], 0, sata_memory_mask, 0, &resources->bars[5]);
         }
 
@@ -156,7 +160,7 @@ BOOL checkCatalogAssignments(const struct PciCatalog* catalog, const struct PciD
     const struct PciResources* resources)
 {
     return catalog->first == device && resources->count == (device->info.function.header_type & 0x7f ? 2 : 6) &&
-        !(conflict && (resources->bars[0].size || resources->bars[5].size));
+        !(conflict && (resources->bars[0].size || resources->bars[4].size || resources->bars[5].size));
 }
 
 enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpace space,
@@ -164,6 +168,16 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
 {
     (void)tree;
     (void)host;
+
+    if (registers[0] == 0x29308086 && space == PCI_IO && (base == 0x700 || base == 0xd040) &&
+        (size == 64 || size == 32)) {
+        if (change_on_map) {
+            registers[change_on_map / 4] ^= change_on_map == 0x20 ? 64 : 1;
+        }
+
+        *address = 0xfe000000 + (ULONG)base;
+        return PCI_ADDRESS_MAPPED;
+    }
 
     if (registers[0] == 0x29228086 && base) {
         if (space == PCI_IO && base == 0xd040 && size == 32) {
@@ -751,6 +765,108 @@ static BOOL checkInactiveXhci(BOOL high)
     return valid;
 }
 
+static BOOL checkQemuSmbus(unsigned scenario, BOOL direct)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = 0x2930, .class_code = 0x0c0500,
+            .revision = 2, .header_type = 0x80},
+        .info.command = 0x103,
+        .info.has_subsystem = TRUE,
+        .info.subsystem_vendor = 0x1af4,
+        .info.subsystem_device = 0x1100
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(0x0c050002, 0);
+    registers[0] = 0x29308086;
+    registers[1] = 0x103;
+    registers[3] = 0x800000;
+    registers[4] = registers[7] = registers[9] = registers[12] = 0;
+    registers[8] = 0x701;
+    registers[0x2c / 4] = 0x11001af4;
+    registers[0x100 / 4] = 0;
+    io_mask = 0xffffffc1;
+
+    switch (scenario) {
+        case 0:
+            break;
+        case 1:
+            firmware = TRUE;
+            break;
+        case 2:
+            registers[8] = 0xd041;
+            break;
+        case 3:
+            device.info.subsystem_vendor = 0x8086;
+            registers[0x2c / 4] = 0x11008086;
+            break;
+        case 4:
+            device.info.function.revision = 3;
+            registers[2] |= 1;
+            break;
+        case 5:
+            device.info.function.class_code ^= 1;
+            registers[2] ^= 0x100;
+            break;
+        case 6:
+            registers[8] = 1;
+            break;
+        case 7:
+            registers[9] = 0xc0000000;
+            break;
+        case 8:
+            registers[12] = 0xfffc0000;
+            break;
+        case 9:
+            device.info.command = registers[1] = 0x100;
+            break;
+        case 10:
+            zero = PCI_ADDRESS_MAPPED;
+            break;
+        case 11:
+            registers[0x2c / 4] ^= 1;
+            break;
+        case 12:
+            registers[8] |= 32;
+            break;
+        case 13:
+            conflict = TRUE;
+            break;
+        case 14:
+            change_on_map = 0x2c;
+            break;
+        case 15:
+            change_on_map = 0x20;
+            break;
+        case 16:
+            change_on_map = 4;
+            break;
+        case 17:
+            firmware = TRUE;
+            io_mask = 0xffc1;
+            break;
+        case 18:
+            firmware = TRUE;
+            io_mask = 0xffffffe1;
+            break;
+    }
+
+    BOOL ready = direct ? prepareAssignedDevice(&config, &catalog, &catalog, &device.board) :
+                          prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario >= 3) {
+        // Other layouts remain pending. Stale or conflicting assignments fail.
+        return ready == (scenario <= 10) && !device.resources_prepared && !writes &&
+            device.resources.bars[4].mask == (scenario == 10 ? 0xffffffc1 : 0);
+    }
+
+    const struct PciBar* bar = &device.resources.bars[4];
+    return ready && device.resources_prepared && !writes && registers[1] == 0x103 &&
+        bar->size == 64 && bar->mask == 0xffffffc1 && device.board.base_size[4] == 0xffffffc1 &&
+        device.board.base_address[4] == (scenario == 2 ? 0xfe00d040 : 0xfe000700);
+}
+
 static BOOL checkQemuSata(unsigned scenario, BOOL direct)
 {
     struct PciConfig config = {0};
@@ -779,7 +895,7 @@ static BOOL checkQemuSata(unsigned scenario, BOOL direct)
     registers[0xa8 / 4] = 0x100012;
     registers[0xac / 4] = 0x48;
     registers[0x100 / 4] = 0;
-    sata_io_mask = 0xffffffe1;
+    io_mask = 0xffffffe1;
     sata_memory_mask = 0xfffff000;
 
     switch (scenario) {
@@ -843,7 +959,7 @@ static BOOL checkQemuSata(unsigned scenario, BOOL direct)
             break;
         case 18:
             firmware = TRUE;
-            sata_io_mask = 0xffe1;
+            io_mask = 0xffe1;
             break;
         case 19:
             firmware = TRUE;
@@ -1091,6 +1207,12 @@ int main(void)
 
     if (!checkInactiveXhci(FALSE) || !checkInactiveXhci(TRUE)) {
         return 130;
+    }
+
+    for (unsigned scenario = 0; scenario < 19; ++scenario) {
+        if (!checkQemuSmbus(scenario, FALSE) || (scenario < 3 && !checkQemuSmbus(scenario, TRUE))) {
+            return 37;
+        }
     }
 
     for (unsigned scenario = 0; scenario < 21; ++scenario) {
