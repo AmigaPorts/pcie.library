@@ -11,47 +11,42 @@ LONG bindDeviceInterrupt(PciInterruptProvider* InterruptBase, struct PciCatalog*
     struct PciDevice* device = catalogDevice(catalog, board);
 
     if (!device || !server || !server->is_Code) {
-        return GIC400_ERR_INVALID_ARGUMENT;
+        return INTERR_BAD_ARGUMENT;
     }
 
-    if (!hasInterruptProvider(InterruptBase, 9, 156)) {
-        return GIC400_ERR_NOT_READY;
+    if (!hasInterruptProvider(InterruptBase)) {
+        return INTERR_NOT_READY;
     }
 
     if (device->interrupt_type && device->interrupt_type != PCI_IRQ_INTX) {
-        return GIC400_ERR_NOT_ROUTABLE;
+        return INTERR_NOT_ROUTABLE;
     }
 
     if (device->interrupt_type && device->interrupt_provider != InterruptBase) {
-        return GIC400_ERR_NOT_READY;
+        return INTERR_NOT_READY;
     }
 
     if (device->interrupt_allocation) {
-        return GIC400_ERR_NOT_READY;
+        return INTERR_NOT_READY;
     }
 
     if (!device->interrupt_prepared) {
-        return GIC400_ERR_NOT_READY;
+        return INTERR_NOT_READY;
     }
 
     if (!device->info.interrupt_pin || device->info.interrupt_pin > 4) {
-        return GIC400_ERR_NOT_ROUTABLE;
+        return INTERR_NOT_ROUTABLE;
     }
 
     if (device->interrupt_server) {
         return device->interrupt_server == server && device->interrupt_library == InterruptBase ?
-            0 : GIC400_ERR_ALREADY_REGISTERED;
+            0 : INTERR_REGISTERED;
     }
 
     // The private resolved IRQ remains authoritative even if a caller changes
     // the writable public pci_dev. Polarity must be set before registration.
-    LONG status = SetIntPolarity(device->interrupt_irq, device->interrupt_active_low);
-
-    if (status) {
-        return status;
-    }
-
-    status = AddIntServerEx(device->interrupt_irq, 0, device->interrupt_edge, server);
+    ULONG flags = (device->interrupt_edge ? INTF_EDGE : 0) | (device->interrupt_active_low ? INTF_ACTIVE_LOW : 0);
+    LONG status = AddInterruptServer(device->interrupt_irq, flags, server);
 
     if (status) {
         return status;
@@ -68,24 +63,24 @@ LONG unbindDeviceInterrupt(struct PciCatalog* catalog, struct pci_dev* board, st
     struct PciDevice* device = catalogDevice(catalog, board);
 
     if (!device || !server) {
-        return GIC400_ERR_INVALID_ARGUMENT;
+        return INTERR_BAD_ARGUMENT;
     }
 
     if (!device->interrupt_server) {
-        return GIC400_ERR_NOT_FOUND;
+        return INTERR_NOT_FOUND;
     }
 
     if (device->interrupt_server != server) {
-        return GIC400_ERR_INVALID_ARGUMENT;
+        return INTERR_BAD_ARGUMENT;
     }
 
     PciInterruptProvider* InterruptBase = device->interrupt_library;
 
     if (!InterruptBase) {
-        return GIC400_ERR_NOT_READY;
+        return INTERR_NOT_READY;
     }
 
-    LONG status = RemIntServerEx(device->interrupt_irq, server);
+    LONG status = RemInterruptServer(device->interrupt_irq, server);
 
     if (status) {
         return status;

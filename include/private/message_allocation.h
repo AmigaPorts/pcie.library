@@ -24,7 +24,7 @@ struct PciMessageAllocation {
 // messages and provider for releasePciMessages to retry. Never discard that state
 // or fall back to another interrupt mode while state.messages remains non-NULL.
 LONG reservePciMessages(struct ExecBase* exec_base, PciInterruptProvider* interrupt_base,
-    ULONG type, ULONG minimum, ULONG maximum, ULONG limit, struct PciMessageAllocation* allocation);
+    APTR controller, ULONG type, ULONG minimum, ULONG maximum, ULONG limit, struct PciMessageAllocation* allocation);
 
 // Before releasing a published allocation, the caller quiesces the device,
 // disables its message mode, drains delivery and removes all handlers. The

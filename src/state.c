@@ -33,19 +33,20 @@ static PciInterruptProvider* openInterrupts(struct ExecBase* SysBase)
 {
 #ifdef __amigaos4__
     struct ExecIFace* exec = (struct ExecIFace*)SysBase->MainInterface;
-    struct Library* library = exec->OpenLibrary("interrupt.library", 1);
+    struct Library* library = exec->OpenLibrary(INTERRUPTNAME, INTERRUPT_VERSION);
     if (!library) {
         return NULL;
     }
 
-    PciInterruptProvider* provider = (PciInterruptProvider*)exec->GetInterface(library, "main", 1, NULL);
+    PciInterruptProvider* provider = (PciInterruptProvider*)exec->GetInterface(
+        library, INTERRUPT_INTERFACE, INTERRUPT_VERSION, NULL);
     if (!provider) {
         exec->CloseLibrary(library);
     }
 
     return provider;
 #else
-    return OpenLibrary((CONST_STRPTR)"interrupt.library", 1);
+    return OpenLibrary((CONST_STRPTR)INTERRUPTNAME, INTERRUPT_VERSION);
 #endif
 }
 
@@ -347,7 +348,7 @@ BOOL initializePciState(struct ExecBase* SysBase, struct PciState* result)
     }
 
     pending.interrupt_base = openInterrupts(SysBase);
-    if (!hasInterruptProvider(pending.interrupt_base, 13, 192)) {
+    if (!hasInterruptProvider(pending.interrupt_base)) {
         goto failed;
     }
 

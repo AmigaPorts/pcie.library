@@ -41,7 +41,7 @@ static LONG reserveMessages(struct ExecBase* SysBase, PciInterruptProvider* prov
     // must leave a reachable record even though no public mode was acquired.
     device->interrupt_allocation = allocation;
 
-    LONG result = reservePciMessages(SysBase, provider, type, minimum, maximum,
+    LONG result = reservePciMessages(SysBase, provider, device->message_controller, type, minimum, maximum,
         type == PCI_IRQ_MSI ? allocation->msi.vectors : allocation->msix.vectors, &allocation->messages);
 
     if (result > 0) {

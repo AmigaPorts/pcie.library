@@ -25,7 +25,7 @@ LONG allocateIntx(PciInterruptProvider* interrupt_base, struct PciCatalog* catal
         return PCIE_ERR_NODEV;
     }
 
-    if (!hasInterruptProvider(interrupt_base, 9, 156)) {
+    if (!hasInterruptProvider(interrupt_base)) {
         return PCIE_ERR_NOTSUPP;
     }
 

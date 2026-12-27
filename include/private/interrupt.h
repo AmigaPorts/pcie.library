@@ -27,7 +27,7 @@ BOOL resolveDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, const struct
 
 struct pci_dev;
 
-// Prepare a catalog record through the public interrupt.library query (1.12+).
+// Prepare a catalog record through the public interrupt.library v2 query.
 // The caller holds an open library reference, retains the resource/root/host,
 // and serializes the catalog. Commit IRQ/trigger/polarity only after resolution;
 // failure leaves the record unchanged. Pin zero publishes no INTx source.
@@ -38,17 +38,10 @@ BOOL prepareDeviceInterrupt(APTR tree_base, APTR root, APTR bridge, PciInterrupt
 
 struct Interrupt;
 
-// Bind the original client server through public interrupt.library (1.9+), at
-// the reference INTx priority zero. The provider invokes the original D0/A1/A6
-// callback directly. Use prepared private routing, not writable pci_dev fields.
-// Caller holds an open provider reference and serializes catalog/configuration
-// plus an Exec Disable/Enable pair across polarity selection and registration.
-// Keep the source quiescent during setup and retain provider, record and server
-// until successful removal (and return of any callback already in progress).
-// These helpers do not enable/mask the PCI function. The interrupt provider
-// owns controller configuration and native vector allocation.
-// Return existing GIC status codes; failures preserve the binding record. A
-// failed registration can leave the otherwise unowned source polarity selected.
+// Bind the original client server through interrupt.library v2 with the
+// resolved trigger and polarity. Use the private route retained at discovery.
+// Keep the source quiescent during setup and retain the provider, record and
+// server until successful removal. Failures preserve the binding record.
 LONG bindDeviceInterrupt(PciInterruptProvider* interrupt_base, struct PciCatalog* catalog,
     struct pci_dev* board, struct Interrupt* server);
 

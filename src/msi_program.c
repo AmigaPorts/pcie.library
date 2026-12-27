@@ -28,8 +28,8 @@ BOOL programMsi(const struct PciConfig* config, ULONG device, const struct PciMs
     ULONG count, const struct InterruptMessage* message)
 {
     if (!valid(capability) || !message || !count || count > capability->vectors ||
-        (count & (count - 1)) || (message->address_low & 3) || message->data > 0xffff ||
-        (message->data & (count - 1)) || (!(capability->control & 0x80) && message->address_high)) {
+        (count & (count - 1)) || (message->im_AddressLow & 3) || message->im_Data > 0xffff ||
+        (message->im_Data & (count - 1)) || (!(capability->control & 0x80) && message->im_AddressHigh)) {
         return FALSE;
     }
 
@@ -48,9 +48,9 @@ BOOL programMsi(const struct PciConfig* config, ULONG device, const struct PciMs
 
     // MSI stays disabled across every partial write and failed readback. The
     // caller retains the block until hardware teardown has completed.
-    return writeChecked(config, device, capability->offset + 4, 4, message->address_low) &&
-        (!(control & 0x80) || writeChecked(config, device, capability->offset + 8, 4, message->address_high)) &&
-        writeChecked(config, device, capability->data_offset, 2, message->data) &&
+    return writeChecked(config, device, capability->offset + 4, 4, message->im_AddressLow) &&
+        (!(control & 0x80) || writeChecked(config, device, capability->offset + 8, 4, message->im_AddressHigh)) &&
+        writeChecked(config, device, capability->data_offset, 2, message->im_Data) &&
         writeChecked(config, device, capability->offset + 2, 2, (control & ~0x70UL) | (enabled << 4));
 }
 

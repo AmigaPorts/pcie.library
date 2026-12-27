@@ -8,17 +8,22 @@
 LONG pciInterruptError(LONG status)
 {
     switch (status) {
-        case GIC400_ERR_NO_MEMORY:
-            return PCIE_ERR_NOMEM;
-        case GIC400_ERR_NOT_READY:
-        case GIC400_ERR_ALREADY_REGISTERED:
+        case INTERR_BUSY:
+        case INTERR_TRIGGER:
+        case INTERR_NOT_READY:
+        case INTERR_REGISTERED:
             return PCIE_ERR_BUSY;
-        case GIC400_ERR_NOT_ROUTABLE:
+        case INTERR_UNSUPPORTED:
+        case INTERR_NO_CONTROLLER:
+        case INTERR_NOT_ROUTABLE:
             return PCIE_ERR_NOTSUPP;
-        case GIC400_ERR_INVALID_IRQ:
-        case GIC400_ERR_INVALID_ARGUMENT:
+        case INTERR_NO_MESSAGES:
+        case INTERR_NO_MEMORY:
+            return PCIE_ERR_NOMEM;
+        case INTERR_BAD_NUMBER:
+        case INTERR_BAD_ARGUMENT:
             return PCIE_ERR_INVAL;
-        case GIC400_ERR_NOT_FOUND:
+        case INTERR_NOT_FOUND:
             return PCIE_ERR_NODEV;
         default:
             return PCIE_ERR_IO;
@@ -49,7 +54,7 @@ LONG releasePciMessages(struct ExecBase* SysBase, struct PciMessageAllocation* a
     while (allocation->count) {
         ULONG count = allocation->type == PCI_IRQ_MSI ? allocation->count : 1;
         ULONG first = allocation->count - count;
-        LONG status = FreeMessageInterrupts(allocation->messages[first].irq, count);
+        LONG status = FreeInterruptMessages(&allocation->messages[first], count);
 
         if (status) {
             return pciInterruptError(status);
@@ -65,7 +70,7 @@ LONG releasePciMessages(struct ExecBase* SysBase, struct PciMessageAllocation* a
 }
 
 LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* InterruptBase,
-    ULONG type, ULONG minimum, ULONG maximum, ULONG limit, struct PciMessageAllocation* allocation)
+    APTR controller, ULONG type, ULONG minimum, ULONG maximum, ULONG limit, struct PciMessageAllocation* allocation)
 {
     if (!SysBase || !allocation || !maximum || minimum > maximum || !limit ||
         (type != PCI_IRQ_MSI && type != PCI_IRQ_MSIX) ||
@@ -77,7 +82,11 @@ LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* Interrup
         return PCIE_ERR_BUSY;
     }
 
-    if (!hasInterruptProvider(InterruptBase, 13, 192)) {
+    if (!hasInterruptProvider(InterruptBase)) {
+        return PCIE_ERR_NOTSUPP;
+    }
+
+    if (!controller) {
         return PCIE_ERR_NOTSUPP;
     }
 
@@ -109,11 +118,15 @@ LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* Interrup
 
     *allocation = (struct PciMessageAllocation){InterruptBase, messages, type, 0, capacity};
 
-    LONG status = GIC400_ERR_NO_MEMORY;
+    LONG status = INTERR_NO_MEMORY;
 
     if (type == PCI_IRQ_MSI) {
         for (ULONG count = capacity; count >= minimum; count /= 2) {
-            status = AllocMessageInterrupts(count, messages);
+            status = AllocInterruptMessages(controller, count, INTMF_BLOCK, messages);
+
+            if (status == INTERR_NO_MESSAGES) {
+                status = INTERR_NO_MEMORY;
+            }
 
             if (!status) {
                 allocation->count = count;
@@ -121,13 +134,17 @@ LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* Interrup
                 return count;
             }
 
-            if (status != GIC400_ERR_NO_MEMORY) {
+            if (status != INTERR_NO_MEMORY) {
                 break;
             }
         }
     } else {
         while (allocation->count < capacity) {
-            status = AllocMessageInterrupts(1, messages + allocation->count);
+            status = AllocInterruptMessages(controller, 1, 0, messages + allocation->count);
+
+            if (status == INTERR_NO_MESSAGES) {
+                status = INTERR_NO_MEMORY;
+            }
 
             if (status) {
                 break;
@@ -137,7 +154,7 @@ LONG reservePciMessages(struct ExecBase* SysBase, PciInterruptProvider* Interrup
         }
 
         if (allocation->count == capacity ||
-            (status == GIC400_ERR_NO_MEMORY && allocation->count >= minimum)) {
+            (status == INTERR_NO_MEMORY && allocation->count >= minimum)) {
             return allocation->count;
         }
     }

@@ -76,7 +76,9 @@ LONG bindDeviceMessage(struct ExecBase* SysBase, struct PciCatalog* catalog,
     }
 
     PciInterruptProvider* InterruptBase = allocation->messages.provider;
-    LONG result = AddIntServerEx(allocation->messages.messages[vector].irq, 0, TRUE, server);
+    struct InterruptMessage* message = &allocation->messages.messages[vector];
+
+    LONG result = AddInterruptServer(message->im_Number, message->im_Flags, server);
 
     if (result) {
         return pciInterruptError(result);
@@ -151,7 +153,7 @@ LONG unbindDeviceMessage(struct PciCatalog* catalog, struct pci_dev* board,
     }
 
     PciInterruptProvider* InterruptBase = allocation->messages.provider;
-    LONG result = RemIntServerEx(allocation->messages.messages[vector].irq, server);
+    LONG result = RemInterruptServer(allocation->messages.messages[vector].im_Number, server);
 
     if (result) {
         return pciInterruptError(result);

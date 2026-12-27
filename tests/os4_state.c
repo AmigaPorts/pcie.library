@@ -61,7 +61,7 @@ static void closeKey(struct DeviceTreeIFace* self, APTR key)
 static struct Library* openLibrary(struct ExecIFace* self, CONST_STRPTR name, ULONG version)
 {
     (void)self;
-    if (steps++ != 3 || !rootHeld || strcmp(name, "interrupt.library") || version != 1) {
+    if (steps++ != 3 || !rootHeld || strcmp(name, INTERRUPTNAME) || version != INTERRUPT_VERSION) {
         abort();
     }
 
@@ -84,7 +84,8 @@ static struct Interface* obtain(struct ExecIFace* self, struct Library* base, CO
     ULONG version, const struct TagItem* tags)
 {
     (void)self;
-    if (version != 1 || strcmp(name, "main") || tags) {
+    if (tags || (base == &resource ? version != 1 || strcmp(name, "main") :
+        version != INTERRUPT_VERSION || strcmp(name, INTERRUPT_INTERFACE))) {
         abort();
     }
 
@@ -135,7 +136,7 @@ int main(void)
     tree.DT_OpenKey = openKey;
     tree.DT_CloseKey = closeKey;
     provider.Data.LibBase = &library;
-    provider.Data.Version = 1;
+    provider.Data.Version = INTERRUPT_VERSION;
 
     for (failure = NO_RESOURCE; failure <= MISSING_IRQ_METHODS; ++failure) {
         steps = 0;

@@ -5,7 +5,7 @@
 
 BOOL programMsixVector(const struct PciMsixTables* tables, ULONG vector, const struct InterruptMessage* message)
 {
-    if (!message || (message->address_low & 3) || !tables || !tables->table || (tables->table & 7) ||
+    if (!message || (message->im_AddressLow & 3) || !tables || !tables->table || (tables->table & 7) ||
         !tables->table_size || (tables->table_size & 15) || tables->table_size > 2048 * 16 ||
         vector >= tables->table_size / 16 ||
         (uint64_t)tables->table + tables->table_size > UINT64_C(0x100000000)) {
@@ -20,12 +20,12 @@ BOOL programMsixVector(const struct PciMsixTables* tables, ULONG vector, const s
 
     // Each entry has an independent full-width message. Leave its mask and all
     // neighboring entries/PBA bits untouched; readback completes posted writes.
-    writePciLong(entry, message->address_low);
-    writePciLong(entry + 1, message->address_high);
-    writePciLong(entry + 2, message->data);
+    writePciLong(entry, message->im_AddressLow);
+    writePciLong(entry + 1, message->im_AddressHigh);
+    writePciLong(entry + 2, message->im_Data);
 
-    return readPciLong(entry) == message->address_low && readPciLong(entry + 1) == message->address_high &&
-        readPciLong(entry + 2) == message->data;
+    return readPciLong(entry) == message->im_AddressLow && readPciLong(entry + 1) == message->im_AddressHigh &&
+        readPciLong(entry + 2) == message->im_Data;
 }
 
 BOOL enableMsix(const struct PciConfig* config, ULONG device, const struct PciMsix* capability,

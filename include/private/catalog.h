@@ -34,6 +34,7 @@ struct PciDevice {
     BOOL prefer_msi;
     BOOL interrupt_prepared, interrupt_edge, interrupt_active_low;
     ULONG interrupt_irq, interrupt_type;
+    APTR message_controller;
     PciInterruptProvider* interrupt_provider;
     struct Interrupt* interrupt_server;
     PciInterruptProvider* interrupt_library;

@@ -14,6 +14,7 @@ struct DtInterrupt {
 // A phandle is a tree-wide identity, not a node's position in enumeration.
 // Reject reserved handles, conflicting legacy aliases and duplicate identities.
 APTR dtFindPhandle(APTR tree_base, APTR root, ULONG phandle);
+APTR dtResolvePhandle(APTR tree_base, APTR root, APTR property);
 
 // Decode a device's indexed interrupt in its immediate interrupt domain.
 // interrupts-extended takes precedence. Ordinary interrupts follow explicit or

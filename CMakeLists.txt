@@ -14,6 +14,9 @@ endif()
 
 if(NOT TARGET interrupt)
     CPMGetPackage(interrupt.library)
+    set(INTERRUPT_SDK_ONLY ON)
+    add_subdirectory("${interrupt.library_SOURCE_DIR}" interrupt-sdk EXCLUDE_FROM_ALL)
+    unset(INTERRUPT_SDK_ONLY)
 endif()
 
 if(AMIGAOS4)

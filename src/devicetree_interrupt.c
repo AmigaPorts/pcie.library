@@ -73,6 +73,13 @@ APTR dtFindPhandle(APTR DeviceTreeBase, APTR root, ULONG phandle)
     return found;
 }
 
+APTR dtResolvePhandle(APTR DeviceTreeBase, APTR root, APTR property)
+{
+    ULONG phandle;
+
+    return propertyCell(DeviceTreeBase, property, &phandle) ? dtFindPhandle(DeviceTreeBase, root, phandle) : NULL;
+}
+
 static APTR parentStep(APTR DeviceTreeBase, APTR root, APTR key)
 {
     if (!key) {
@@ -85,9 +92,7 @@ static APTR parentStep(APTR DeviceTreeBase, APTR root, APTR key)
         return DT_GetParent(key);
     }
 
-    ULONG phandle;
-
-    return propertyCell(DeviceTreeBase, property, &phandle) ? dtFindPhandle(DeviceTreeBase, root, phandle) : NULL;
+    return dtResolvePhandle(DeviceTreeBase, root, property);
 }
 
 static BOOL interruptCells(APTR DeviceTreeBase, APTR key, ULONG* cells)

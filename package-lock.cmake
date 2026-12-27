@@ -8,7 +8,8 @@ CPMDeclarePackage(CPMLicenses.cmake
 )
 # Common CMake additions for Amiga
 CPMDeclarePackage(CMakeAmigaCommon
-  GIT_TAG 1.0.9
+  VERSION 1.0.9
+  GIT_TAG 3ffdf1dc50372505dcdb3e6dcdb216dfc791301c
   GITHUB_REPOSITORY AmigaPorts/cmake-amiga-common-library
 )
 # Emu68 devicetree.resource
@@ -17,9 +18,9 @@ CPMDeclarePackage(devicetree.resource
   GITHUB_REPOSITORY AmigaPorts/devicetree.resource
   EXCLUDE_FROM_ALL YES
 )
-# Emu68 interrupt.library
+# Common 68k and native OS4 SDK
 CPMDeclarePackage(interrupt.library
-  GIT_TAG 1fd55d40511ebc6ceea34322558a3e8b7814d20c
+  GIT_TAG 879f7c1f546f84736414296cfb6bdd32cb991818
   GITHUB_REPOSITORY AmigaPorts/interrupt.library
-  EXCLUDE_FROM_ALL YES
+  DOWNLOAD_ONLY YES
 )
