@@ -127,6 +127,12 @@ BOOL readAssignedBars(APTR tree, APTR host, const struct PciFunction* function,
     *supplied = firmware;
     if (firmware) {
         *resources = (struct PciResources){.count = 6};
+        if (registers[0] == 0xa1238086) {
+            // Correct size but wrong decoder width for SBA.
+            return decodeBar(snapshot->bars[0], snapshot->bars[1], 0xffffff04, UINT32_MAX, &resources->bars[0]) &&
+                decodeBar(snapshot->bars[4], 0, 0xffffffe1, 0, &resources->bars[4]);
+        }
+
         return decodeBar(snapshot->bars[0], snapshot->bars[1], 0xff000004, UINT32_MAX, &resources->bars[0]);
     }
 
@@ -152,7 +158,15 @@ enum PciAddressResult lookupPciAddress(APTR tree, APTR host, enum PciAddressSpac
         return PCI_ADDRESS_MAPPED;
     }
 
-    if ((space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) &&
+    if (registers[0] == 0xa1238086 && space == PCI_IO && base == 0xefa0 && size == 32) {
+        *address = 0xfe00efa0;
+        return PCI_ADDRESS_MAPPED;
+    }
+
+    if ((registers[0] == 0xa1218086 && space == PCI_MEMORY32 && base == 0xc0000000 && size == 0x4000) ||
+        (registers[0] == 0xa1238086 && space == PCI_MEMORY64 && size == 256 &&
+            (base == 0xc0000000 || base == UINT64_C(0x100000000))) ||
+        (space == PCI_MEMORY64 && (base == 0xc0000000 || base == UINT64_C(0x100000000)) &&
             (size == 0x10000 || size == 0x1000)) ||
         ((space == PCI_MEMORY64 || space == PCI_MEMORY32) && base == 0xc0000000 && size == 0x1000000)) {
         registers[2] ^= change_on_map;
@@ -181,6 +195,7 @@ static void setup(ULONG class_revision, ULONG message)
     registers[4] = 0xc0000004;
     registers[5] = 0;
     registers[6] = 0;
+    registers[8] = 0;
     registers[12] = 0xfffc0000;
     registers[14] = 0;
     registers[0x34 / 4] = 0x40;
@@ -387,6 +402,67 @@ static BOOL checkPchBar0(UWORD id, ULONG class_code, ULONG size, unsigned scenar
         device.board.base_address[0] == 0xfa000000 && bar->size == size &&
         bar->mask == (~(uint64_t)(size - 1) | 4) &&
         bar->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000);
+}
+
+static BOOL checkPchSystem(BOOL smbus, ULONG command, unsigned scenario)
+{
+    struct PciConfig config = {0};
+    struct PciDevice device = {
+        .config = &config,
+        .info.function = {.vendor_id = 0x8086, .device_id = smbus ? 0xa123 : 0xa121,
+            .class_code = smbus ? 0x0c0500 : 0x058000},
+        .info.command = command
+    };
+    struct PciCatalog catalog = {&device, &device, 1};
+
+    setup(device.info.function.class_code << 8, 0);
+    registers[0] = (ULONG)device.info.function.device_id << 16 | 0x8086;
+    registers[1] = command;
+    registers[4] = smbus ? 0xc0000004 : 0xc0000000;
+    registers[8] = smbus ? 0xefa1 : 0;
+    registers[12] = 0;
+    registers[0x100 / 4] = 0;
+
+    switch (scenario) {
+        case 1:
+            registers[4] = 4;
+            registers[5] = 1;
+            break;
+        case 2:
+            registers[4] |= 0x80;
+            break;
+        case 3:
+            registers[4] ^= 4;
+            break;
+        case 4:
+            registers[6] = 0x501;
+            break;
+        case 5:
+            change_on_map = 1;
+            break;
+        case 6:
+            registers[8] |= 0x10000;
+            break;
+        case 7:
+            firmware = TRUE;
+            break;
+    }
+
+    BOOL ready = prepareReadOnlyDevice(&config, &catalog, &catalog, &device.board);
+    if (scenario > 1 || (scenario && !smbus)) {
+        return !device.resources_prepared && !writes;
+    }
+
+    const struct PciBar* memory = &device.resources.bars[0];
+    const struct PciBar* ports = &device.resources.bars[4];
+
+    return ready && device.resources_prepared && !writes && registers[1] == command &&
+        device.board.base_address[0] == 0xfa000000 &&
+        memory->address == (scenario ? UINT64_C(0x100000000) : 0xc0000000) &&
+        memory->size == (smbus ? 256 : 0x4000) &&
+        memory->mask == (smbus ? UINT64_C(0xffffffffffffff04) : 0xffffc000) &&
+        (!smbus || (ports->address == 0xefa0 && ports->size == 32 && ports->mask == 0xffe1 &&
+            device.board.base_address[4] == 0xfe00efa0));
 }
 
 static BOOL checkInactiveXhci(BOOL high)
@@ -612,6 +688,14 @@ int main(void)
             !checkPchBar0(0xa13a, 0x078000, 0x1000, scenario) ||
             !checkPchBar0(0xa13b, 0x078000, 0x1000, scenario)) {
             return 150 + scenario;
+        }
+    }
+
+    for (unsigned command = 1; command < 8; ++command) {
+        for (unsigned scenario = 0; scenario < 8; ++scenario) {
+            if (!checkPchSystem(FALSE, command, scenario) || !checkPchSystem(TRUE, command, scenario)) {
+                return 170 + scenario;
+            }
         }
     }
 

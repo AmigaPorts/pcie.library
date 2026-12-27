@@ -1,15 +1,25 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "allocation.h"
 
-// Intel 100 Series/C230 PCH-H, 332691-001EN sections 15.1.9-10 (MEI),
-// 18.1.11 (xHCI) and 20.1.12-13 (thermal). All use a non-prefetchable
-// 64-bit BAR at offset 0x10 with a fixed register window.
+// Intel 100 Series/C230 PCH-H, 332691-001EN PM_DATA_BAR, SMBMBAR,
+// SBA and sections 15.1.9-10 (MEI), 18.1.11 (xHCI), 20.1.12-13 (thermal).
 static ULONG pchBar0Size(const struct PciDevice* device, const struct PciBarSnapshot* snapshot)
 {
     const struct PciFunction* function = &device->info.function;
 
-    if (function->vendor_id != 0x8086 || snapshot->count != 6 || snapshot->shifts[0] ||
-        (snapshot->bars[0] & 15) != 4) {
+    const ULONG* bars = snapshot->bars;
+
+    if (function->vendor_id != 0x8086 || snapshot->count != 6 || snapshot->shifts[0]) {
+        return 0;
+    }
+
+    if (function->device_id == 0xa121 && function->class_code == 0x058000 &&
+        (function->device >> 8) == device->config->first_bus && !(bars[0] & 15) &&
+        !bars[1] && !bars[2] && !bars[3] && !bars[4] && !bars[5]) {
+        return 0x4000;
+    }
+
+    if ((bars[0] & 15) != 4) {
         return 0;
     }
 
@@ -19,6 +29,14 @@ static ULONG pchBar0Size(const struct PciDevice* device, const struct PciBarSnap
 
     if ((function->device >> 8) != device->config->first_bus) {
         return 0;
+    }
+
+    // SMBMBAR implements bits 63:8. SBA implements only bits 15:5.
+    // Leave I/O decoding active only when SBA is the sole port BAR.
+    if (function->device_id == 0xa123 && function->class_code == 0x0c0500 &&
+        !bars[2] && !bars[3] && !bars[5] && !snapshot->shifts[4] &&
+        (bars[4] & 0xffff001f) == 1 && (bars[4] & 0xffe0)) {
+        return 0x100;
     }
 
     if ((function->device_id == 0xa131 && function->class_code == 0x118000) ||
@@ -43,9 +61,15 @@ BOOL snapshotDeviceBars(const struct PciDevice* device, struct PciBarSnapshot* s
     const ULONG* bars = snapshot->bars;
     ULONG size = pchBar0Size(device, snapshot);
 
-    if (size && ((bars[0] & ~15U) || bars[1])) {
+    if (size && ((bars[0] & ~15U) || ((bars[0] & 4) && bars[1]))) {
         snapshot->pch_bar0_size = size;
         snapshot->memory_probes &= ~1U;
+
+        if (function->device_id == 0xa123) {
+            snapshot->pch_smbus = TRUE;
+            snapshot->probe_decode &= ~1U;
+        }
+
         if (!snapshot->memory_probes && !snapshot->rom) {
             snapshot->probe_decode &= ~2U;
         }
@@ -138,7 +162,8 @@ BOOL prepareUnprobedResources(APTR tree_base, APTR bridge, struct PciDevice* dev
     // assignment before translating it, even if its base is unchanged.
     ULONG size = pchBar0Size(device, saved);
 
-    if (size && resources->bars[0].size != size) {
+    if ((size && resources->bars[0].size != size) ||
+        (saved->pch_smbus && resources->bars[4].mask != fixedBarMask(saved, 4))) {
         return FALSE;
     }
 

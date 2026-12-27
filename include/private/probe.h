@@ -87,6 +87,7 @@ struct PciBarSnapshot {
     // Retain a disabled ROM's register for revalidation without sizing it.
     UBYTE skip_rom;
     UBYTE sata_layout;
+    UBYTE pch_smbus;
     ULONG pch_bar0_size;
 };
 
@@ -122,7 +123,15 @@ ULONG pchSataMask(UBYTE layout, unsigned index);
 static inline uint64_t fixedBarMask(const struct PciBarSnapshot* snapshot, unsigned index)
 {
     if (snapshot->pch_bar0_size && !index) {
+        if (!(snapshot->bars[0] & 4)) {
+            return ~(snapshot->pch_bar0_size - 1U);
+        }
+
         return ~(uint64_t)(snapshot->pch_bar0_size - 1) | 4;
+    }
+
+    if (snapshot->pch_smbus && index == 4) {
+        return 0xffe1;
     }
 
     return snapshot->sata_layout ? pchSataMask(snapshot->sata_layout, index) : 0;
