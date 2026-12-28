@@ -4,6 +4,7 @@
 
 #include <exec/exec.h>
 #include <interfaces/exec.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,7 +22,8 @@ static ULONG alignment = 64;
 static ULONG physical_start = 0x02000000;
 static ULONG active, interfaces, skipped, denied;
 static ULONG denied_attrs = MEMATTRF_NOT_MAPPED;
-static UBYTE arena[80 * 1024] __attribute__((aligned(8192)));
+enum { ARENA_SIZE = 80 * 1024, ARENA_ALIGN = 8192 };
+static UBYTE* arena;
 static UBYTE* buffer;
 static BOOL fail_data, fail_record, fail_mmu;
 
@@ -46,7 +48,7 @@ static APTR allocate(struct ExecIFace* self, uint32 size, const struct TagItem* 
         tags[3].ti_Tag != AVT_Alignment || tags[3].ti_Data != alignment ||
         tags[4].ti_Tag != AVT_PhysicalAlignment || tags[4].ti_Data != alignment ||
         tags[5].ti_Tag != AVT_ClearWithValue || tags[5].ti_Data ||
-        tags[6].ti_Tag != TAG_DONE || size % alignment || size > sizeof(arena) - alignment || buffer) {
+        tags[6].ti_Tag != TAG_DONE || size % alignment || size > ARENA_SIZE - alignment || buffer) {
         abort();
     }
 
@@ -152,6 +154,10 @@ static APTR physical(struct MMUIFace* self, APTR page)
 
 int main(void)
 {
+    // The loaded data segment may not retain the ELF section alignment.
+    static UBYTE storage[ARENA_SIZE + ARENA_ALIGN - 1];
+    arena = (UBYTE*)(((uintptr_t)storage + ARENA_ALIGN - 1) & ~(uintptr_t)(ARENA_ALIGN - 1));
+
     static struct ExecIFace exec = {
         .SuperState = superState, .UserState = userState,
         .GetCPUInfo = cpuInfo,
@@ -164,8 +170,8 @@ int main(void)
     mmu.GetMemoryAttrs = attributes;
     mmu.GetPhysicalAddress = physical;
 
-    struct PciDmaRange range = {physical_start, sizeof(arena), 0x90000000};
-    struct PciDmaRange other = {physical_start, sizeof(arena), 0x70000000};
+    struct PciDmaRange range = {physical_start, ARENA_SIZE, 0x90000000};
+    struct PciDmaRange other = {physical_start, ARENA_SIZE, 0x70000000};
     struct PciHost second = { .dma = {&other, 1, 64, NULL} };
     struct PciHost first = { .dma = {&range, 1, 64, NULL}, .next = &second };
     struct PciDevice b = { .config = &second.config };
@@ -225,7 +231,7 @@ int main(void)
     CHECK(releaseBoardDma(&sys, &hosts, NULL, adjacent, 0));
     b.resources_prepared = FALSE;
 
-    memset(arena, 0x5a, sizeof(arena));
+    memset(arena, 0x5a, ARENA_SIZE);
     UBYTE* ptr = allocateBoardDma(&sys, &hosts, &a.board, size - 1, 0);
     CHECK(ptr == arena + 64 && active == 2 && !interfaces);
     CHECK(!ptr[0] && !ptr[size - 1] && ptr[size] == 0x5a);
@@ -288,7 +294,7 @@ int main(void)
         ULONG reserved = (bytes + alignment - 1) & ~(alignment - 1);
         ULONG bus = (ULONG)other.bus + alignment;
 
-        memset(arena, 0x5a, sizeof(arena));
+        memset(arena, 0x5a, ARENA_SIZE);
         ptr = allocateBoardDma(&sys, &hosts, NULL, bytes, 0);
         CHECK(ptr == arena + alignment && !interfaces);
         CHECK(ptr[-1] == 0x5a && !ptr[reserved - 1] && ptr[reserved] == 0x5a);
