@@ -20,7 +20,7 @@ struct PciInterruptSet {
 // Library-owned callback entry. The provider never retains the caller's server.
 // Initialize before registration; client is published/cleared with dispatch
 // excluded. Forward the live client on every call using the native
-// Exec ABI (D0/A1/A6 on 68k, exception context, ExecBase and is_Data on OS4).
+// Exec ABI (D0/A1/A5/A6 on 68k, exception context, ExecBase and is_Data on OS4).
 void initPciInterruptServer(struct PciInterruptServer* server);
 
 // Coordinator for the existing public interrupt API. The Resident supplies the

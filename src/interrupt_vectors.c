@@ -187,6 +187,11 @@ LONG addInterruptVectorServer(struct ExecBase* SysBase, struct PciCatalog* catal
         return server->client == client && server->bound ? PCIE_OK : PCIE_ERR_BUSY;
     }
 
+#if defined(__mc68000__) || defined(__amigaos4__)
+    // interrupt.library orders the forwarding server at registration time.
+    server->server.is_Node.ln_Pri = client->is_Node.ln_Pri;
+#endif
+
     LONG result;
 
     if (device->interrupt_type == PCI_IRQ_INTX) {

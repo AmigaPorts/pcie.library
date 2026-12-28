@@ -30,12 +30,13 @@ static ULONG dispatch(ULONG irq CALLBACK_REGISTER("d0"), struct PciInterruptServ
 #elif defined(__mc68000__)
     register ULONG result asm("d0") = irq;
     register APTR data asm("a1") = client->is_Data;
+    register APTR code asm("a5") = (APTR)client->is_Code;
     register struct ExecBase* sys_base asm("a6") = exec_base;
 
     __asm__ volatile("jsr (%[code])"
-                     : "+r"(result), "+r"(data), "+r"(sys_base)
-                     : [code] "a"(client->is_Code)
-                     : "d1", "a0", "a5", "cc", "memory");
+                     : "+r"(result), "+r"(data), "+r"(sys_base), [code] "+a"(code)
+                     :
+                     : "d1", "a0", "cc", "memory");
 
     return result;
 #else
