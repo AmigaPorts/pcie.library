@@ -18,6 +18,72 @@ static uint64_t address(const UBYTE* p)
     return dword(p) | ((uint64_t)dword(p + 4) << 32);
 }
 
+// On the PC the ROM's /memory describes CPU-addressed Fast RAM. The
+// motherboard area below 16 MiB has separate backing. Cross-check every
+// byte against the original variable-length Multiboot memory records.
+BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, ULONG base, ULONG size)
+{
+    if (!units || !units->handoff || !units->handoff->groups || !map || base < 0x1000000 ||
+        !size || ((base | size) & 4095) || size - 1 > UINT32_MAX - base) {
+        return FALSE;
+    }
+
+    uint64_t end = (uint64_t)base + size;
+    for (const struct DmarUnit* unit = units; unit; unit = unit->next) {
+        const struct DmarWindow* window = &unit->window;
+        if ((window->physical < end && window->physical + window->size > base) ||
+            (window->base < end && (uint64_t)window->base + window->size > base)) {
+            return FALSE;
+        }
+    }
+    for (const struct DmarGroup* group = units->handoff->groups; group; group = group->next) {
+        for (const struct DmarReservation* region = group->reserved; region; region = region->next) {
+            if (region->first < end && region->last >= base) {
+                return FALSE;
+            }
+        }
+    }
+
+    // Firmware records can overlap or arrive out of order. Always finish
+    // the scan, even if an earlier available record covered the whole bank.
+    for (uint64_t first = base; first < end;) {
+        uint64_t next = first;
+        for (ULONG offset = 0; offset < bytes;) {
+            const UBYTE* p = map + offset;
+            if (bytes - offset < 4) {
+                return FALSE;
+            }
+
+            ULONG length = dword(p);
+            if (length < 20 || length > bytes - offset - 4) {
+                return FALSE;
+            }
+            offset += length + 4;
+
+            uint64_t start = address(p + 4);
+            uint64_t span = address(p + 12);
+            if (span > UINT64_MAX - start) {
+                return FALSE;
+            }
+            if (!span || start >= end || start + span <= base) {
+                continue;
+            }
+            if (dword(p + 20) != 1) {
+                return FALSE;
+            }
+            if (start <= first && start + span > next) {
+                next = start + span;
+            }
+        }
+        if (next == first) {
+            return FALSE;
+        }
+        first = next;
+    }
+
+    return TRUE;
+}
+
 static BOOL validTable(const UBYTE* data, ULONG size)
 {
     if (!data || size < 48 || data[0] != 'D' || data[1] != 'M' || data[2] != 'A' || data[3] != 'R' ||

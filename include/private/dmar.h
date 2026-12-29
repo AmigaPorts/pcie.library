@@ -149,3 +149,19 @@ BOOL beginDmarHandoff(struct ExecBase* exec_base, const struct PciHosts* hosts, 
 // drain DMA. A diagnostic sample cannot substitute for beginDmarHandoff.
 BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
     const struct DmarTimer* timers, ULONG count);
+
+// Classic PC table storage uses CPU physical Fast RAM. Never put these
+// pages in a device DMA pool or publish them through the board API.
+struct DmarPages {
+    APTR address;
+    ULONG physical, size;
+};
+
+BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, ULONG base, ULONG size);
+
+// Task context under the library semaphore. Supply a complete handoff
+// sample and an empty result. Pages are zeroed and unpublished. Only
+// free pages that no hardware can reference.
+BOOL allocateDmarPages(struct ExecBase* exec_base, APTR tree_base, const struct DmarUnit* units,
+    ULONG count, struct DmarPages* result);
+void freeDmarPages(struct ExecBase* exec_base, struct DmarPages* pages);

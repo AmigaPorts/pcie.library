@@ -182,6 +182,7 @@ add_executable(dmar_plan EXCLUDE_FROM_ALL
     tests/dmar_state.c
     src/dma_acpi.c
     src/dmar_discovery.c
+    src/dmar_memory.c
     src/dmar_state.c
     src/device.c
     src/io.c

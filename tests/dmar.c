@@ -143,6 +143,61 @@ static int testInterrupts(void)
     return 0;
 }
 
+static int testTableRam(void)
+{
+    const ULONG base = 0x1000000, size = 0x3000;
+    struct DmarReservation reservation = {.first = base + size, .last = base + size + 4095};
+    struct DmarGroup group = {.reserved = &reservation};
+    struct DmarPlan plan = {.groups = &group};
+    struct DmarUnit unit = {.handoff = &plan, .window = {.base = 0xf0000000, .size = 4096,
+        .physical = UINT64_C(0x101000000)}};
+
+    // Two adjacent available records in reverse order. A one-byte extension
+    // makes the following Multiboot record unaligned.
+    UBYTE map[73] = {
+        [0] = 21, [5] = 0x10, [7] = 1, [13] = 0x20, [20] = 1, [24] = 0xff,
+        [25] = 20, [32] = 1, [38] = 0x10, [45] = 1,
+        [49] = 20, [54] = 0x30, [56] = 1, [61] = 1, [69] = 2
+    };
+    CHECK(checkDmarRam(&unit, map, sizeof(map), base, size));
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base, size - 1));
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base + 1, 4096));
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), 0xfffff000, 8192));
+    CHECK(!checkDmarRam(&unit, map, 48, base, size));
+    for (ULONG bytes = 50; bytes < sizeof(map); ++bytes) {
+        CHECK(!checkDmarRam(&unit, map, bytes, base, size));
+    }
+
+    map[54] = 0x20;
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base, size));
+    map[69] = 1;
+    CHECK(checkDmarRam(&unit, map, sizeof(map), base, size));
+    map[4] = 1;
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base, size));
+    map[4] = 0;
+    map[49] = 19;
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base, size));
+    map[49] = 20;
+    for (unsigned i = 53; i < 61; ++i) {
+        map[i] = 0xff;
+    }
+    CHECK(!checkDmarRam(&unit, map, sizeof(map), base, size));
+
+    reservation.first = base + size - 4096;
+    CHECK(!checkDmarRam(&unit, map, 49, base, size));
+    reservation.first = base + size;
+    unit.window.base = base;
+    CHECK(!checkDmarRam(&unit, map, 49, base, size));
+    unit.window.base = 0xf0000000;
+    unit.window.physical = base;
+    CHECK(!checkDmarRam(&unit, map, 49, base, size));
+    unit.window.physical = base - 4096;
+    CHECK(checkDmarRam(&unit, map, 49, base, size));
+    unit.handoff = NULL;
+    CHECK(!checkDmarRam(&unit, map, 49, base, size));
+    return 0;
+}
+
 int main(void)
 {
     const ULONG size = 142;
@@ -261,5 +316,6 @@ int main(void)
     CHECK(resolve(0x721, 0, sizeof(dmar)) && route.unit == 2 && calls == 4);
     CHECK(!route.shared && route.requester == 0x721);
     CHECK(!resolve(0x720, 0, sizeof(dmar)) && calls == 4);
-    return testInterrupts();
+    int result = testInterrupts();
+    return result ? result : testTableRam();
 }
