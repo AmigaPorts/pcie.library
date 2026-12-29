@@ -57,7 +57,8 @@ enum DmarSourceType { DMAR_IOAPIC = 3, DMAR_HPET = 4, DMAR_NAMESPACE = 5 };
 // function and several namespace devices can share one DMA engine.
 struct DmarSource {
     struct DmarSource* next;
-    ULONG record, unit, registers;
+    ULONG record, unit, registers, size;
+    uint64_t physical; // DRHD firmware address, never a guest pointer
     UWORD requester;
     UBYTE type, number;
     const UBYTE* name; // Borrowed ANDD object name for namespace devices only
@@ -124,12 +125,14 @@ struct DmarUnit {
     struct DmarWindow window;
     struct DmarState state;
     ULONG endpoint_masters, bridge_masters;
+    ULONG ioapics, hpets, namespace_devices;
 };
 
-// Sample only controllers with PCI groups in discoverDmarPlan. Keep the
+// Sample each controller referenced by a PCI group or firmware source
+// in discoverDmarPlan, including units with no PCI clients. Keep the
 // catalog and register mappings stable under the same library semaphore.
 // A successful sample can describe active firmware. Even a zero status
 // and no enabled bus masters do not establish ownership or quiescence.
 // Start with an empty list. Failure leaves it empty.
-BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarGroup* groups, struct DmarUnit** result);
+BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarPlan* plan, struct DmarUnit** result);
 void freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);

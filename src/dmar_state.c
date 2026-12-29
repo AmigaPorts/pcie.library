@@ -69,36 +69,52 @@ void freeDmarUnits(struct ExecBase* SysBase, struct DmarUnit* units)
     }
 }
 
-BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarGroup* groups, struct DmarUnit** result)
+// A single DRHD can serve many PCI groups and firmware devices. Check
+// every binding before the first register read, even for an existing unit.
+static struct DmarUnit* collectUnit(struct ExecBase* SysBase, struct DmarUnit** list,
+    ULONG index, const struct DmarWindow* window)
 {
-    if (!SysBase || !groups || !result || *result) {
+    if (!window->base || (window->base & 4095) || window->size < 4096 ||
+        window->size - 1 > UINT32_MAX - window->base) {
+        return NULL;
+    }
+
+    for (struct DmarUnit* unit = *list; unit; unit = unit->next) {
+        if (unit->unit == index) {
+            if (unit->window.record != window->record || unit->window.base != window->base ||
+                unit->window.size != window->size || unit->window.physical != window->physical) {
+                return NULL;
+            }
+            return unit;
+        }
+    }
+
+    struct DmarUnit* unit = allocatePciData(SysBase, sizeof(*unit), TRUE);
+    if (unit) {
+        unit->unit = index;
+        unit->window = *window;
+        unit->next = *list;
+        *list = unit;
+    }
+    return unit;
+}
+
+BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarPlan* plan, struct DmarUnit** result)
+{
+    if (!SysBase || !plan || !plan->groups || !plan->interrupts_checked || !result || *result) {
         return FALSE;
     }
 
     struct DmarUnit* pending = NULL;
-    for (const struct DmarGroup* group = groups; group; group = group->next) {
+    for (const struct DmarGroup* group = plan->groups; group; group = group->next) {
         const struct DmarRoute* route = &group->route;
-        if (!group->members || !group->registers || (group->registers & 4095) ||
-            route->size < 4096 || route->size - 1 > UINT32_MAX - group->registers || !checkDevices(group)) {
+        if (!group->members || !checkDevices(group)) {
             goto failed;
         }
 
-        struct DmarUnit* unit = pending;
-        while (unit && unit->unit != route->unit) {
-            unit = unit->next;
-        }
-
+        struct DmarWindow window = {route->record, group->registers, route->size, route->physical};
+        struct DmarUnit* unit = collectUnit(SysBase, &pending, route->unit, &window);
         if (!unit) {
-            unit = allocatePciData(SysBase, sizeof(*unit), TRUE);
-            if (!unit) {
-                goto failed;
-            }
-            unit->unit = route->unit;
-            unit->window = (struct DmarWindow){route->record, group->registers, route->size, route->physical};
-            unit->next = pending;
-            pending = unit;
-        } else if (unit->window.record != route->record || unit->window.base != group->registers ||
-            unit->window.size != route->size || unit->window.physical != route->physical) {
             goto failed;
         }
 
@@ -115,6 +131,28 @@ BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarGroup* groups, s
         }
     }
 
+    for (const struct DmarSource* source = plan->sources; source; source = source->next) {
+        struct DmarWindow window = {source->record, source->registers, source->size, source->physical};
+        struct DmarUnit* unit = collectUnit(SysBase, &pending, source->unit, &window);
+        if (!unit) {
+            goto failed;
+        }
+
+        switch (source->type) {
+            case DMAR_IOAPIC:
+                ++unit->ioapics;
+                break;
+            case DMAR_HPET:
+                ++unit->hpets;
+                break;
+            case DMAR_NAMESPACE:
+                ++unit->namespace_devices;
+                break;
+            default:
+                goto failed;
+        }
+    }
+
     // Bracket a second configuration check with two independent samples.
     // Never return a partial list if any device or controller has changed.
     for (struct DmarUnit* unit = pending; unit; unit = unit->next) {
@@ -122,7 +160,7 @@ BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarGroup* groups, s
             goto failed;
         }
     }
-    for (const struct DmarGroup* group = groups; group; group = group->next) {
+    for (const struct DmarGroup* group = plan->groups; group; group = group->next) {
         if (!checkDevices(group)) {
             goto failed;
         }

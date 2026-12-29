@@ -101,6 +101,8 @@ BOOL discoverDmarPlan(struct ExecBase* SysBase, APTR DeviceTreeBase,
         }
 
         source->registers = windows[source->unit].base;
+        source->size = windows[source->unit].size;
+        source->physical = windows[source->unit].physical;
     }
 
     freePciData(SysBase, windows, count * sizeof(*windows));
