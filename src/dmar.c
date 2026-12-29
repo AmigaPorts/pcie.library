@@ -18,6 +18,79 @@ static uint64_t address(const UBYTE* p)
     return dword(p) | ((uint64_t)dword(p + 4) << 32);
 }
 
+static BOOL validTable(const UBYTE* data, ULONG size)
+{
+    if (!data || size < 48 || data[0] != 'D' || data[1] != 'M' || data[2] != 'A' || data[3] != 'R' ||
+        dword(data + 4) != size) {
+        return FALSE;
+    }
+
+    UBYTE sum = 0;
+    for (ULONG i = 0; i < size; ++i) {
+        sum += data[i];
+    }
+    return !sum;
+}
+
+static ULONG registerSize(const UBYTE* entry)
+{
+    return 4096UL << (entry[5] & 15);
+}
+
+static BOOL validRegisterBase(uint64_t base, ULONG bytes)
+{
+    return base && !(base & (bytes - 1)) && base <= UINT64_MAX - bytes;
+}
+
+BOOL matchDmarWindows(const UBYTE* data, ULONG size, struct DmarWindow* windows, ULONG count)
+{
+    if (!windows || !count || !validTable(data, size)) {
+        return FALSE;
+    }
+
+    // Include units in other segments and units without current clients.
+    // Their positions still determine the reg indices of later devices.
+    ULONG unit = 0, record = 0;
+    for (ULONG offset = 48; offset < size; ++record) {
+        if (size - offset < 4) {
+            return FALSE;
+        }
+        const UBYTE* entry = data + offset;
+        ULONG length = word(entry + 2);
+        if (length < 4 || length > size - offset) {
+            return FALSE;
+        }
+        offset += length;
+
+        if (word(entry) != 0) {
+            continue;
+        }
+        if (length < 16 || unit >= count) {
+            return FALSE;
+        }
+
+        struct DmarWindow* window = &windows[unit];
+        uint64_t physical = address(entry + 8);
+        ULONG bytes = registerSize(entry);
+        if (window->record != record || window->size != bytes || !validRegisterBase(physical, bytes) ||
+            !window->base || (window->base & 4095) || bytes - 1 > UINT32_MAX - window->base) {
+            return FALSE;
+        }
+
+        for (ULONG i = 0; i < unit; ++i) {
+            const struct DmarWindow* other = &windows[i];
+            if ((physical < other->physical + other->size && other->physical < physical + bytes) ||
+                (window->base < (uint64_t)other->base + other->size &&
+                    other->base < (uint64_t)window->base + bytes)) {
+                return FALSE;
+            }
+        }
+        window->physical = physical;
+        ++unit;
+    }
+    return unit == count;
+}
+
 struct DevicePath {
     UBYTE root, last;
     BOOL bridge;
@@ -128,17 +201,8 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
     BOOL (*reserve)(APTR, uint64_t, uint64_t), APTR context)
 {
     struct DevicePath path;
-    if (!data || size < 48 || !config || !function || !topology || !route ||
-        data[0] != 'D' || data[1] != 'M' || data[2] != 'A' || data[3] != 'R' ||
-        dword(data + 4) != size || !devicePath(config, function, topology, &path)) {
-        return FALSE;
-    }
-
-    UBYTE sum = 0;
-    for (ULONG i = 0; i < size; ++i) {
-        sum += data[i];
-    }
-    if (sum) {
+    if (!config || !function || !topology || !route || !validTable(data, size) ||
+        !devicePath(config, function, topology, &path)) {
         return FALSE;
     }
 
@@ -170,10 +234,10 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
             }
 
             BOOL all = entry[4] & 1;
-            ULONG bytes = 4096UL << (entry[5] & 15);
+            ULONG bytes = registerSize(entry);
             uint64_t base = address(entry + 8);
 
-            if (have_default || !base || (base & (bytes - 1)) || base > UINT64_MAX - bytes ||
+            if (have_default || !validRegisterBase(base, bytes) ||
                 (!all && length == 16) ||
                 !matchScopes(entry + 16, length - 16, &path, all, &matched, &selected.scopes)) {
                 return FALSE;

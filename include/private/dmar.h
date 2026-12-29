@@ -48,6 +48,7 @@ struct DmarGroup {
     ULONG members; // Consecutive entries in the borrowed PCI catalog
     struct DmarRoute route; // scopes.exact counts all real members of this group
     struct DmarReservation* reserved;
+    ULONG registers; // Read-only guest address, zero until discovery succeeds
 };
 
 // Use the checked DMAR snapshot and the unmodified discoverPciHosts catalog.
@@ -57,3 +58,17 @@ struct DmarGroup {
 BOOL planDmarCatalog(struct ExecBase* exec_base, const struct PciHosts* hosts,
     const UBYTE* data, ULONG size, struct DmarGroup** groups);
 void freeDmarGroups(struct ExecBase* exec_base, struct DmarGroup* groups);
+
+struct DmarWindow {
+    ULONG record, base, size;
+    uint64_t physical;
+};
+
+// Match the complete register inventory in firmware order. The caller
+// supplies translated guest windows. Discard the scratch array on failure.
+BOOL matchDmarWindows(const UBYTE* data, ULONG size, struct DmarWindow* windows, ULONG count);
+
+// Classic PC only. The same lifetime rules as planDmarCatalog apply.
+// Validate the device tree and bind all groups without reading registers.
+BOOL discoverDmarGroups(struct ExecBase* exec_base, APTR tree_base,
+    const struct PciHosts* hosts, struct DmarGroup** groups);

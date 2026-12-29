@@ -65,6 +65,38 @@ int main(void)
 {
     const ULONG size = 142;
     checksum(size);
+
+    // The first DRHD belongs to another segment. The RMRR has no window.
+    struct DmarWindow windows[4] = {
+        {0, 0x1000, 4096, 0},
+        {2, 0x3000, 8192, 0},
+        {3, 0x5000, 4096, 0}
+    };
+    CHECK(matchDmarWindows(dmar, size, windows, 3));
+    CHECK(windows[0].physical == 0xfe010000 && windows[1].physical == 0xfe020000);
+    CHECK(!matchDmarWindows(dmar, size, windows, 2));
+    CHECK(!matchDmarWindows(dmar, size, windows, 4));
+    windows[0].record = 1;
+    CHECK(!matchDmarWindows(dmar, size, windows, 3));
+    windows[0].record = 0;
+    windows[1].size = 4096;
+    CHECK(!matchDmarWindows(dmar, size, windows, 3));
+    windows[1].size = 8192;
+    windows[1].base = 0xfffff000;
+    CHECK(!matchDmarWindows(dmar, size, windows, 3));
+    windows[1].base = 0x4000;
+    CHECK(!matchDmarWindows(dmar, size, windows, 3));
+    windows[1].base = 0x3000;
+    dmar[58] = 2;
+    checksum(size);
+    CHECK(!matchDmarWindows(dmar, size, windows, 3));
+    dmar[60] = 1;
+    checksum(size);
+    CHECK(matchDmarWindows(dmar, size, windows, 3) && windows[0].physical == UINT64_C(0x1fe020000));
+    dmar[58] = 1;
+    dmar[60] = 0;
+    checksum(size);
+
     CHECK(resolve(0x721, 0x80, size) && calls == 1);
     CHECK(route.unit == 1 && route.record == 2 && route.size == 8192 && route.physical == 0xfe020000);
     CHECK(route.shared && route.requester == 0x700 && route.scopes.expected == 2 && route.scopes.exact == 1);

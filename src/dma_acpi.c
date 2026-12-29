@@ -91,7 +91,7 @@ static BOOL identifier(APTR DeviceTreeBase, APTR key, const char* name, const ch
     return !DT_FindProperty(key, (CONST_STRPTR)name) || integer(DeviceTreeBase, key, name, 8, value);
 }
 
-static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key)
+static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key, struct DmaInventory* inventory)
 {
     APTR property = DT_FindProperty(key, (CONST_STRPTR)"acpi,table");
 
@@ -107,8 +107,22 @@ static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key)
     }
 
     ULONG signature = cell(data);
+    APTR label = DT_FindProperty(key, (CONST_STRPTR)"acpi,signature");
+    if (label) {
+        const UBYTE* name = DT_GetPropValue(label);
+        if (!name || DT_GetPropLen(label) != 5 || name[4] || cell(name) != signature) {
+            return FALSE;
+        }
+    }
 
-    if (signature == UINT32_C(0x444d4152) || signature == UINT32_C(0x49565253) || // DMAR, IVRS
+    if (signature == UINT32_C(0x444d4152)) { // DMAR
+        if (inventory->dmar || size < 48) {
+            return FALSE;
+        }
+        inventory->dmar = key;
+    }
+
+    if (signature == UINT32_C(0x49565253) || // IVRS
         signature == UINT32_C(0x494f5254) || signature == UINT32_C(0x56494f54) || // IORT, VIOT
         signature == UINT32_C(0x52494d54)) {
         return FALSE;
@@ -128,12 +142,11 @@ static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key)
     return TRUE;
 }
 
-// _DMA describes fixed bridge windows, not an IOMMU's current translations.
-// Without an IOMMU backend, refuse remapping descriptions instead of treating
-// their RAM as identity DMA. Validate the complete table snapshot first so a
-// missing/error table cannot be mistaken for the absence of remapping hardware.
-static BOOL directDma(APTR DeviceTreeBase, APTR root, APTR acpi)
+// Validate the complete snapshot so missing or unreadable tables cannot
+// be mistaken for the absence of remapping hardware.
+static BOOL inspectTables(APTR DeviceTreeBase, APTR root, struct DmaInventory* inventory)
 {
+    APTR acpi = inventory->acpi;
     APTR tables = dtFindCompatible(DeviceTreeBase, root, NULL, "acpi,tables");
     ULONG count;
 
@@ -176,7 +189,7 @@ static BOOL directDma(APTR DeviceTreeBase, APTR root, APTR acpi)
 
             ++found;
 
-            if (!first && !checkDmaTable(DeviceTreeBase, key)) {
+            if (!first && !checkDmaTable(DeviceTreeBase, key, inventory)) {
                 return FALSE;
             }
 
@@ -319,9 +332,9 @@ static BOOL translate(struct AcpiDma* state, APTR key, uint64_t start, uint64_t 
     return FALSE; // Truncated/missing EndTag.
 }
 
-BOOL checkDirectDma(APTR DeviceTreeBase, APTR bridge, APTR* namespace_key)
+BOOL readDmaInventory(APTR DeviceTreeBase, APTR bridge, struct DmaInventory* result)
 {
-    if (!DeviceTreeBase || !bridge || !namespace_key) {
+    if (!DeviceTreeBase || !bridge || !result) {
         return FALSE;
     }
 
@@ -349,11 +362,24 @@ BOOL checkDirectDma(APTR DeviceTreeBase, APTR bridge, APTR* namespace_key)
         return FALSE;
     }
 
-    if (!directDma(DeviceTreeBase, root, acpi)) {
+    struct DmaInventory pending = {.acpi = acpi};
+    if (!inspectTables(DeviceTreeBase, root, &pending)) {
         return FALSE;
     }
 
-    *namespace_key = acpi;
+    *result = pending;
+    return TRUE;
+}
+
+BOOL checkDirectDma(APTR tree_base, APTR bridge, APTR* namespace_key)
+{
+    // Neither _DMA nor dma-ranges describes active IOMMU translations.
+    struct DmaInventory inventory;
+    if (!namespace_key || !readDmaInventory(tree_base, bridge, &inventory) || inventory.dmar) {
+        return FALSE;
+    }
+
+    *namespace_key = inventory.acpi;
     return TRUE;
 }
 

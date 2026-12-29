@@ -4,6 +4,15 @@
 #include <exec/types.h>
 #include <stdint.h>
 
+struct DmaInventory {
+    APTR acpi;
+    APTR dmar;
+};
+
+// Inspect the whole namespace. A DMAR node requires separate validation
+// and never permits direct DMA. Mixed or unsupported remappers fail.
+BOOL readDmaInventory(APTR tree_base, APTR bridge, struct DmaInventory* result);
+
 // Check for remapping before interpreting either source of fixed DMA windows.
 // An explicit dma-ranges property can be used without an ACPI namespace.
 BOOL checkDirectDma(APTR tree_base, APTR bridge, APTR* namespace_key);
