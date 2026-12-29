@@ -26,7 +26,7 @@ struct DevicePath {
 };
 
 static BOOL devicePath(const struct PciConfig* config, const struct PciFunction* function,
-    const UWORD* parents, struct DevicePath* path)
+    const struct DmarTopology* topology, struct DevicePath* path)
 {
     ULONG slot = function->device;
     unsigned bus = slot >> 8;
@@ -48,7 +48,14 @@ static BOOL devicePath(const struct PciConfig* config, const struct PciFunction*
             return TRUE;
         }
 
-        slot = parents[bus];
+        // Root, upstream and downstream ports preserve the requester ID.
+        // Only accept a PCIe-to-PCI bridge immediately above an endpoint.
+        unsigned type = topology->port[bus];
+        if (type < 4 || type > 7 || (type == 7 && (path->depth != 1 || path->bridge))) {
+            return FALSE;
+        }
+
+        slot = topology->parents[bus];
         unsigned primary = slot >> 8;
 
         if (primary >= bus || primary < path->root) {
@@ -59,7 +66,7 @@ static BOOL devicePath(const struct PciConfig* config, const struct PciFunction*
 }
 
 static BOOL matchScopes(const UBYTE* scope, ULONG remaining, const struct DevicePath* path,
-    BOOL include_all, BOOL* matched)
+    BOOL include_all, BOOL* matched, struct DmarCoverage* scopes)
 {
     *matched = FALSE;
 
@@ -89,11 +96,17 @@ static BOOL matchScopes(const UBYTE* scope, ULONG remaining, const struct Device
             if (include_all || (scope[5] > path->root && scope[5] <= path->last)) {
                 return FALSE;
             }
+            if (scopes) {
+                ++scopes->expected;
+            }
             if (prefix && depth <= path->depth) {
                 // A subtree includes the named bridge and its descendants.
                 BOOL bridge = depth < path->depth || path->bridge;
                 if ((type == 2) != bridge) {
                     return FALSE;
+                }
+                if (scopes && depth == path->depth) {
+                    ++scopes->exact;
                 }
                 *matched = TRUE;
             } else if (prefix && !path->bridge) {
@@ -111,13 +124,13 @@ static BOOL matchScopes(const UBYTE* scope, ULONG remaining, const struct Device
 }
 
 BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* config,
-    const struct PciFunction* function, const UWORD parents[256], struct DmarRoute* route,
+    const struct PciFunction* function, const struct DmarTopology* topology, struct DmarRoute* route,
     BOOL (*reserve)(APTR, uint64_t, uint64_t), APTR context)
 {
     struct DevicePath path;
-    if (!data || size < 48 || !config || !function || !parents || !route ||
+    if (!data || size < 48 || !config || !function || !topology || !route ||
         data[0] != 'D' || data[1] != 'M' || data[2] != 'A' || data[3] != 'R' ||
-        dword(data + 4) != size || !devicePath(config, function, parents, &path)) {
+        dword(data + 4) != size || !devicePath(config, function, topology, &path)) {
         return FALSE;
     }
 
@@ -130,6 +143,8 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
     }
 
     struct DmarRoute selected = {0};
+    selected.shared = path.depth > 1 && topology->port[function->device >> 8] == 7;
+    selected.requester = selected.shared ? function->device & 0xff00 : function->device;
     BOOL have_default = FALSE;
     ULONG unit = 0, record = 0;
 
@@ -159,15 +174,32 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
             uint64_t base = address(entry + 8);
 
             if (have_default || !base || (base & (bytes - 1)) || base > UINT64_MAX - bytes ||
-                (!all && length == 16) || !matchScopes(entry + 16, length - 16, &path, all, &matched)) {
+                (!all && length == 16) ||
+                !matchScopes(entry + 16, length - 16, &path, all, &matched, &selected.scopes)) {
                 return FALSE;
             }
+
+            // Secondary:00.0 can be the requester even when that function
+            // is absent. It must agree on ownership but cannot satisfy an
+            // explicit scope or claim an absent device's reserved memory.
+            if (selected.shared && path.slots[0] && !all) {
+                BOOL alias;
+                path.slots[0] = 0;
+                if (!matchScopes(entry + 16, length - 16, &path, FALSE, &alias, NULL) || alias != matched) {
+                    return FALSE;
+                }
+                path.slots[0] = (UBYTE)function->device;
+            }
+
             have_default = all;
             if (matched && selected.size) {
                 return FALSE;
             }
             if (matched || (all && !selected.size)) {
-                selected = (struct DmarRoute){record, ordinal, bytes, base};
+                selected.record = record;
+                selected.unit = ordinal;
+                selected.size = bytes;
+                selected.physical = base;
             }
         } else if (word(entry) == 1) {
             if (length < 32) {
@@ -179,7 +211,7 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
 
             uint64_t first = address(entry + 8), last = address(entry + 16);
             if (first >= last || (first & 4095) || (last & 4095) != 4095 || last == UINT64_MAX ||
-                !matchScopes(entry + 24, length - 24, &path, FALSE, &matched)) {
+                !matchScopes(entry + 24, length - 24, &path, FALSE, &matched, &selected.scopes)) {
                 return FALSE;
             }
         }
@@ -201,7 +233,7 @@ BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* co
             }
 
             BOOL matched;
-            if (!matchScopes(entry + 24, length - 24, &path, FALSE, &matched) ||
+            if (!matchScopes(entry + 24, length - 24, &path, FALSE, &matched, NULL) ||
                 (matched && !reserve(context, address(entry + 8), address(entry + 16)))) {
                 return FALSE;
             }

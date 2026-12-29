@@ -12,7 +12,10 @@
 // Segment zero starts at bus 2. Bridge 02:03.0 leads to bus 5 and
 // 05:04.1 leads to bus 7. Both children use the same local device number.
 static const struct PciConfig config = {.first_bus = 2, .last_bus = 7};
-static UWORD parents[256] = {[5] = 0x218, [7] = 0x521};
+static struct DmarTopology topology = {
+    .parents = {[5] = 0x218, [7] = 0x521},
+    .port = {[5] = 4, [7] = 7}
+};
 static UBYTE dmar[] = {
     [0] = 'D', 'M', 'A', 'R',
     [8] = 1,
@@ -55,7 +58,7 @@ static void checksum(ULONG size)
 static BOOL resolve(ULONG slot, UBYTE header, ULONG size)
 {
     struct PciFunction function = {.device = slot, .header_type = header};
-    return resolveDmarDevice(dmar, size, &config, &function, parents, &route, reserve, &calls);
+    return resolveDmarDevice(dmar, size, &config, &function, &topology, &route, reserve, &calls);
 }
 
 int main(void)
@@ -64,8 +67,11 @@ int main(void)
     checksum(size);
     CHECK(resolve(0x721, 0x80, size) && calls == 1);
     CHECK(route.unit == 1 && route.record == 2 && route.size == 8192 && route.physical == 0xfe020000);
+    CHECK(route.shared && route.requester == 0x700 && route.scopes.expected == 2 && route.scopes.exact == 1);
     CHECK(resolve(0x521, 1, size) && route.unit == 1 && calls == 1);
+    CHECK(!route.shared && route.requester == 0x521 && route.scopes.exact == 1);
     CHECK(resolve(0x720, 0, size) && route.unit == 1 && calls == 1);
+    CHECK(route.shared && route.requester == 0x700 && !route.scopes.exact);
     CHECK(resolve(0x218, 1, size) && route.unit == 2 && route.record == 3 && calls == 1);
     CHECK(resolve(0x520, 0, size) && route.unit == 2 && route.physical == 0xfe030000 && calls == 1);
 
@@ -74,11 +80,17 @@ int main(void)
     CHECK(!resolve(0x721, 0, size));
     checksum(size);
     CHECK(!resolve(0x721, 2, size) && !resolve(0x1721, 0, size));
-    parents[7] = 0xffff;
+    topology.parents[7] = 0xffff;
     CHECK(!resolve(0x721, 0, size));
-    parents[7] = 0x721;
+    topology.parents[7] = 0x721;
     CHECK(!resolve(0x721, 0, size));
-    parents[7] = 0x521;
+    topology.parents[7] = 0x521;
+    topology.port[7] = 8;
+    CHECK(!resolve(0x721, 0, size));
+    topology.port[7] = 7;
+    topology.port[5] = 7;
+    CHECK(!resolve(0x721, 0, size) && !resolve(0x521, 1, size));
+    topology.port[5] = 4;
 
     // A conflicting final record must fail before any reservation is emitted.
     dmar[54] = 0;
@@ -118,7 +130,7 @@ int main(void)
     }
     checksum(size);
     struct PciFunction function = {.device = 0x721};
-    CHECK(!resolveDmarDevice(dmar, size, &config, &function, parents, &route, reserve, NULL));
+    CHECK(!resolveDmarDevice(dmar, size, &config, &function, &topology, &route, reserve, NULL));
     CHECK(calls == 2 && route.unit == 2);
 
     // Move the subtree to a different root. The RMRR still applies when
@@ -129,7 +141,11 @@ int main(void)
     dmar[128] = 28;
     dmar[130] = 0;
     checksum(sizeof(dmar));
+    // The endpoint's new explicit owner omits its shared requester.
+    CHECK(!resolve(0x721, 0, sizeof(dmar)) && calls == 3);
+    topology.port[7] = 6;
     CHECK(resolve(0x721, 0, sizeof(dmar)) && route.unit == 2 && calls == 4);
+    CHECK(!route.shared && route.requester == 0x721);
     CHECK(!resolve(0x720, 0, sizeof(dmar)) && calls == 4);
     return 0;
 }
