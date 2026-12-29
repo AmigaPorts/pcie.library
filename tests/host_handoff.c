@@ -36,6 +36,9 @@ int testPciHandoff(void)
     endpoint[4] = 6;
     endpoint[6] = 16;
     endpoint[14] = 0x80;
+    endpoint[16] = 4;
+    endpoint[19] = 0x80;
+    endpoint[20] = 1;
     endpoint[52] = 64;
     endpoint[64] = 0x10;
     endpoint[65] = 80;
@@ -50,8 +53,22 @@ int testPciHandoff(void)
     struct PciHosts hosts = {.first = &first, .catalog = {&parent, &child, 2}};
     int result = 0;
 
+    parent.resources.count = 2;
+    child.resources.count = 6;
+    child.resources.bars[0].config = UINT64_C(0x180000004);
+    CHECK(!checkPciHandoffStart(&hosts));
+    child.resources_prepared = TRUE;
+    CHECK(checkPciHandoffStart(&hosts));
+    child.board.owner = (struct Node*)&child;
+    CHECK(!checkPciHandoffStart(&hosts));
+    child.board.owner = NULL;
+    endpoint[20] = 2;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[20] = 1;
+
     CHECK(!checkPciHandoff(&hosts));
     endpoint[4] = 2;
+    CHECK(!checkPciHandoffStart(&hosts));
     CHECK(!checkPciHandoff(&hosts));
     child.board.owner = (struct Node*)&child;
     CHECK(checkPciHandoff(&hosts));
@@ -70,6 +87,29 @@ int testPciHandoff(void)
     endpoint[81] = 64;
     CHECK(!checkPciHandoff(&hosts));
     endpoint[81] = 0;
+
+    // A wide resizable BAR can keep the same address while shrinking.
+    endpoint[19] = 0;
+    child.resources.bars[0].config = UINT64_C(0x100000004);
+    endpoint[0x100] = 0x15;
+    endpoint[0x102] = 1;
+    endpoint[0x104] = 0x10;
+    endpoint[0x106] = 1;
+    endpoint[0x108] = 0x20;
+    endpoint[0x109] = 12;
+    CHECK(!checkPciHandoff(&hosts));
+    child.resources.resizable = 1;
+    child.resources.bars[0].size = UINT64_C(1) << 32;
+    CHECK(checkPciHandoff(&hosts));
+    endpoint[0x109] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    child.resources.bars[0].size = 1U << 20;
+    CHECK(checkPciHandoff(&hosts));
+    endpoint[0x100] = endpoint[0x102] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    child.resources.resizable = 0;
+    endpoint[19] = 0x80;
+    child.resources.bars[0].config = UINT64_C(0x180000004);
 
     // Q35 AMD-Vi links MSI -> HT -> MSI -> Secure Device. Both MSI
     // controls must be disabled. Never select one of them for programming.
@@ -104,6 +144,27 @@ int testPciHandoff(void)
     endpoint[0x5b] = 0x80;
     CHECK(!checkPciHandoff(&hosts));
     endpoint[0x5b] = 0;
+    CHECK(checkPciHandoff(&hosts));
+
+    // The old mappings cannot be reused if either half moved during
+    // shutdown. An unrelated decoder could overlap them as well.
+    endpoint[20] = 2;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[20] = 1;
+    endpoint[19] = 0x90;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[19] = 0x80;
+    bridge[19] = 0x80;
+    CHECK(!checkPciHandoff(&hosts));
+    bridge[19] = 0;
+    endpoint[0x33] = 0x40;
+    CHECK(!checkPciHandoff(&hosts));
+    child.resources.disabled_rom = 0x40000000;
+    CHECK(checkPciHandoff(&hosts));
+    child.resources.sata_layout = 0x80;
+    endpoint[0x9c] = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x9c] = 0;
     CHECK(checkPciHandoff(&hosts));
 
     // New function, configuration retry, removal and replacement.

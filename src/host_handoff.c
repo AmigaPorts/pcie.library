@@ -2,7 +2,55 @@
 #include "host.h"
 #include "probe.h"
 
-static BOOL checkStoppedFunction(const struct PciDevice* device, const struct PciFunction* current)
+// A driver stops its controller through a firmware mapping. Other
+// functions can also move a decoder onto that range during the handoff.
+// Compare even unsized slots without issuing any sizing writes.
+static BOOL sameHandoffBars(const struct PciDevice* device)
+{
+    const struct PciFunction* function = &device->info.function;
+    const struct PciResources* saved = &device->resources;
+    struct PciBarSnapshot current;
+
+    if (!sameSataLayout(device->config, function->device, saved->sata_layout) ||
+        !snapshotBars(device->config, function->device, function->header_type, &current) ||
+        current.count != saved->count ||
+        current.rom != (saved->disabled_rom ? saved->disabled_rom : saved->rom.config) ||
+        (current.count == 2 && !sameForwarding(&device->info.forwarding, &current.forwarding))) {
+        return FALSE;
+    }
+
+    unsigned resizable = 0;
+    for (unsigned i = 0; i < current.count; ++i) {
+        const struct PciBar* bar = &saved->bars[i];
+        uint64_t value = current.bars[i];
+
+        // Classic has no runtime helper for variable 64-bit shifts.
+        unsigned shift = current.shifts[i];
+        if (shift) {
+            uint64_t size = shift < 32 ? 1U << shift : (uint64_t)(1U << (shift - 32)) << 32;
+
+            if (bar->size != size) {
+                return FALSE;
+            }
+
+            resizable |= 1U << i;
+        }
+
+        // snapshotBars has checked that a wide BAR has an upper slot.
+        if ((value & 7) == 4) {
+            value |= (uint64_t)current.bars[++i] << 32;
+        }
+
+        if (value != bar->config) {
+            return FALSE;
+        }
+    }
+
+    return resizable == saved->resizable;
+}
+
+static BOOL checkHandoffFunction(const struct PciDevice* device, const struct PciFunction* current,
+    BOOL stopped)
 {
     const struct PciDeviceInfo* saved = &device->info;
     const struct PciFunction* function = &saved->function;
@@ -14,26 +62,29 @@ static BOOL checkStoppedFunction(const struct PciDevice* device, const struct Pc
         return FALSE;
     }
 
-    // A vanished master enable alone is not a driver handoff. The original
-    // requester must still be claimed. Ownership is advisory, so check the
-    // hardware even on claimed functions and on previously inactive ones.
-    if (((saved->command & 4) && !device->board.owner) || device->interrupt_set ||
-        device->interrupt_allocation || device->interrupt_type || device->interrupt_server ||
-        device->interrupt_provider || device->interrupt_library) {
+    if (device->interrupt_set || device->interrupt_allocation || device->interrupt_type ||
+        device->interrupt_server || device->interrupt_provider || device->interrupt_library) {
         return FALSE;
     }
 
-    if (header == 1 && !checkBridgeForwarding(device->config, function->device, &saved->forwarding)) {
+    // Existing masters need complete mappings before the drivers can
+    // take ownership. A cleared command alone cannot prove a handoff.
+    if (!stopped && device->board.owner) {
         return FALSE;
     }
 
+    if ((saved->command & 4) && (!device->resources_prepared || (stopped && !device->board.owner))) {
+        return FALSE;
+    }
+
+    ULONG expected = stopped ? saved->command & ~4U : saved->command;
     ULONG command;
 
-    return checkHandoffCapabilities(device->config, function->device) &&
-        readConfig(device->config, function->device, 4, 2, &command) && command == (saved->command & ~4U);
+    return checkHandoffCapabilities(device->config, function->device) && sameHandoffBars(device) &&
+        readConfig(device->config, function->device, 4, 2, &command) && command == expected;
 }
 
-BOOL checkPciHandoff(const struct PciHosts* hosts)
+static BOOL checkHandoffCatalog(const struct PciHosts* hosts, BOOL stopped)
 {
     if (!hosts || !hosts->first || !hosts->catalog.count || hosts->shared_dma.allocations) {
         return FALSE;
@@ -56,7 +107,7 @@ BOOL checkPciHandoff(const struct PciHosts* hosts)
 
         while ((status = nextPciFunction(&host->config, &cursor, &current)) == PCI_SCAN_FUNCTION) {
             if (!remaining || !device || device->config != &host->config ||
-                !checkStoppedFunction(device, &current)) {
+                !checkHandoffFunction(device, &current, stopped)) {
                 return FALSE;
             }
 
@@ -71,4 +122,14 @@ BOOL checkPciHandoff(const struct PciHosts* hosts)
     }
 
     return !remaining && !device && last == hosts->catalog.last;
+}
+
+BOOL checkPciHandoffStart(const struct PciHosts* hosts)
+{
+    return checkHandoffCatalog(hosts, FALSE);
+}
+
+BOOL checkPciHandoff(const struct PciHosts* hosts)
+{
+    return checkHandoffCatalog(hosts, TRUE);
 }
