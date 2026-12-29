@@ -4,6 +4,7 @@
 
 extern struct ExecBase* SysBase;
 int testDmarState(void);
+int testDmarTables(const struct DmarPlan* plan);
 int testPciHandoff(void);
 int testIvrs(void);
 
@@ -149,6 +150,10 @@ int main(void)
     CHECK(range && range->first == UINT64_C(0x100001000) && range->last == UINT64_C(0x100006fff));
     range = range->next;
     CHECK(range && range->first == UINT64_C(0x100009000) && range->last == UINT64_C(0x100009fff) && !range->next);
+    result = testDmarTables(&inventory);
+    if (result) {
+        goto done;
+    }
     CHECK(!plan(&inventory) && inventory.groups->next == shared);
     freeDmarPlan(SysBase, &inventory);
     CHECK(!inventory.groups && !inventory.sources);

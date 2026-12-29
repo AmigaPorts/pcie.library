@@ -71,6 +71,7 @@ struct DmarPlan {
     // Its comparators' MSI capabilities cannot be inferred from ACPI.
     ULONG unscoped_hpet[8];
     BOOL interrupts_checked, interrupt_remapping; // DMAR advertises support, not active state.
+    ULONG host_width; // DMAR Host Address Width in bits
 };
 
 struct DmarInterrupts {
@@ -165,3 +166,14 @@ BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, U
 BOOL allocateDmarPages(struct ExecBase* exec_base, APTR tree_base, const struct DmarUnit* units,
     ULONG count, struct DmarPages* result);
 void freeDmarPages(struct ExecBase* exec_base, struct DmarPages* pages);
+
+struct DmarLayout {
+    ULONG pages, domains, levels;
+};
+
+// One legacy root per unit in the complete checked list. Keep the plan
+// and list stable. Build only in a fresh, unpublished allocateDmarPages
+// allocation of exactly the planned size. Discard its contents on failure.
+// No controller writes, cache publication or ordinary buffer mappings.
+BOOL planDmarTables(const struct DmarUnit* units, const struct DmarUnit* unit, struct DmarLayout* result);
+BOOL buildDmarTables(const struct DmarUnit* units, const struct DmarUnit* unit, const struct DmarPages* pages);

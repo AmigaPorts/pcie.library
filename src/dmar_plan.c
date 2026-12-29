@@ -317,6 +317,7 @@ BOOL planDmarCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
         goto failed;
     }
 
+    pending.host_width = data[36] + 1;
     *plan = pending;
     return TRUE;
 failed:
