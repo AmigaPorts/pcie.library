@@ -60,7 +60,7 @@ static BOOL validEntries(UBYTE type, const UBYTE* p, ULONG remaining)
 static BOOL validMemory(const UBYTE* p, ULONG length)
 {
     if (length != 32 || (p[0] == 0x22 && word(p + 4) > word(p + 6)) ||
-        (p[1] & ~15U) || p[1] == 1) {
+        (p[1] & ~15U) || p[1] == IVRS_UNITY || address(p + 8)) {
         return FALSE;
     }
 
@@ -169,6 +169,11 @@ BOOL matchIvrsWindows(const struct PciHosts* hosts, const UBYTE* data, ULONG siz
             if (!unit || !validMemory(entry, length)) {
                 return FALSE;
             }
+            struct IvrsWindow* owner = windows + unit - 1;
+            if (!owner->memory_count) {
+                owner->memory = entry;
+            }
+            ++owner->memory_count;
             continue;
         }
 
@@ -181,6 +186,8 @@ BOOL matchIvrsWindows(const struct PciHosts* hosts, const UBYTE* data, ULONG siz
         }
         windows[unit].entries = entry + fixed;
         windows[unit].length = length - fixed;
+        windows[unit].memory = NULL;
+        windows[unit].memory_count = 0;
         ++unit;
     }
 
@@ -318,9 +325,110 @@ static BOOL lookupFunction(const struct IvrsInventory* inventory, UWORD device, 
     return TRUE;
 }
 
+// An IVMD may name the requester itself or any device issuing requests
+// under its ID. Include holes in alias ranges even on a sparsely populated
+// bus. Special and named sources already use their supplied requester ID.
+static BOOL coversRequester(const struct IvrsWindow* window, UWORD requester, UWORD first, UWORD last)
+{
+    if (first <= requester && requester <= last) {
+        return TRUE;
+    }
+
+    for (ULONG offset = 0; offset < window->length;) {
+        const UBYTE* p = window->entries + offset;
+        ULONG bytes = entrySize(window->type, p, window->length - offset);
+        if (!bytes) {
+            return FALSE;
+        }
+        offset += bytes;
+
+        if ((*p == 0x42 || *p == 0x43) && word(p + 5) == requester) {
+            ULONG start = word(p + 1);
+            ULONG end = *p == 0x42 ? start : word(p + 9);
+            if (start <= last && first <= end) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+// Keep firmware scopes separate even when two devices share a requester.
+// Incompatible requirements within one 4 KiB page cannot be implemented
+// independently. Never combine permissions to make a conflict disappear.
+static BOOL addMemory(struct ExecBase* SysBase, struct IvrsMemory** link, const struct IvrsMemory* rule)
+{
+    for (struct IvrsMemory* item = *link; item; item = item->next) {
+        if ((item->first >> 12) > (rule->last >> 12)) {
+            break;
+        }
+        if ((item->last >> 12) >= (rule->first >> 12) && item->flags != rule->flags) {
+            return FALSE;
+        }
+        if (item->first == rule->first && item->last == rule->last &&
+            item->first_device == rule->first_device && item->last_device == rule->last_device) {
+            return TRUE;
+        }
+        if (item->first <= rule->first) {
+            link = &item->next;
+        }
+    }
+
+    struct IvrsMemory* item = allocatePciData(SysBase, sizeof(*item), FALSE);
+    if (!item) {
+        return FALSE;
+    }
+    *item = *rule;
+    item->next = *link;
+    *link = item;
+    return TRUE;
+}
+
+static BOOL planMemory(struct ExecBase* SysBase, const struct IvrsInventory* inventory, struct IvrsPlan* plan)
+{
+    for (ULONG i = 0; i < inventory->count; ++i) {
+        const struct IvrsWindow* window = inventory->windows + i;
+        const UBYTE* p = window->memory;
+        if (window->memory_count && !p) {
+            return FALSE;
+        }
+        for (ULONG j = 0; j < window->memory_count; ++j, p += 32) {
+            if (p[0] < 0x20 || p[0] > 0x22 || !validMemory(p, word(p + 2))) {
+                return FALSE;
+            }
+            struct IvrsMemory rule = {0};
+            rule.first = address(p + 16);
+            rule.last = rule.first + (address(p + 24) - 1);
+            rule.flags = (p[1] & IVRS_EXCLUSION) ? IVRS_EXCLUSION : p[1];
+            rule.first_device = p[0] == 0x20 ? 0 : word(p + 4);
+            rule.last_device = p[0] == 0x20 ? UINT16_MAX : p[0] == 0x21 ? rule.first_device : word(p + 6);
+
+            for (ULONG k = 0; k < plan->count; ++k) {
+                struct IvrsRoute* route = plan->routes + k;
+                if (route != route->first || window->device != route->window->device) {
+                    continue;
+                }
+                if (coversRequester(window, route->requester, rule.first_device, rule.last_device) &&
+                    !addMemory(SysBase, &route->memory, &rule)) {
+                    return FALSE;
+                }
+            }
+        }
+    }
+    return TRUE;
+}
+
 void freeIvrsPlan(struct ExecBase* SysBase, struct IvrsPlan* plan)
 {
     if (plan->routes) {
+        for (ULONG i = 0; i < plan->count; ++i) {
+            struct IvrsMemory* item = plan->routes[i].memory;
+            while (item) {
+                struct IvrsMemory* next = item->next;
+                freePciData(SysBase, item, sizeof(*item));
+                item = next;
+            }
+        }
         freePciData(SysBase, plan->routes, plan->count * sizeof(*plan->routes));
         *plan = (struct IvrsPlan){0};
     }
@@ -336,7 +444,7 @@ BOOL planIvrsCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
     }
 
     struct IvrsPlan pending = {.count = hosts->catalog.count};
-    pending.routes = allocatePciData(SysBase, pending.count * sizeof(*pending.routes), FALSE);
+    pending.routes = allocatePciData(SysBase, pending.count * sizeof(*pending.routes), TRUE);
     if (!pending.routes) {
         return FALSE;
     }
@@ -364,7 +472,7 @@ BOOL planIvrsCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
 
             struct IvrsRoute* route = pending.routes + count;
             *route = (struct IvrsRoute){device, function.window, route, function.requester,
-                function.setting, source.setting};
+                function.setting, source.setting, NULL};
 
             for (ULONG i = 0; i < count; ++i) {
                 const struct IvrsRoute* prior = pending.routes + i;
@@ -382,6 +490,10 @@ BOOL planIvrsCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
     }
 
     if (device || count != pending.count || pending.routes[count - 1].device != hosts->catalog.last) {
+        goto failed;
+    }
+
+    if (!planMemory(SysBase, inventory, &pending)) {
         goto failed;
     }
 

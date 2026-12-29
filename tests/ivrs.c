@@ -11,6 +11,84 @@
 
 extern struct ExecBase* SysBase;
 
+static int testMemory(const struct PciHosts* hosts, struct IvrsInventory* inventory)
+{
+    // Out-of-order physical ranges. The first alias range includes an
+    // unpopulated slot (12). The direct requester (0x100) is absent too.
+    static const UBYTE records[5][32] = {
+        {0x21, 3, 32, 0, 12, 0, [16] = 3, 0x40, 0, 0, 1, [24] = 0xfe, 0x0f},
+        {0x22, 4, 32, 0, 15, 0, 16, 0, [16] = 0, 0x20, [24] = 0, 0x10},
+        {0x20, 0, 32, [16] = 0, 0x10, [24] = 0, 0x10},
+        {0x21, 15, 32, 0, 9, 0, [16] = 0, 0x20, [24] = 0, 0x10},
+        {0x21, 6, 32, 0, 0, 1, [16] = 0, 0x30, [24] = 0, 0x10}
+    };
+    UBYTE extra[2][32] = {
+        {0x21, 8, 32, 0, 9, 0, [16] = 0, 0x20, [24] = 0, 0x10},
+        {0x21, 3, 32, 0, 8, 0, [16] = 2, 0x50, 0, 0, 1, [24] = 1}
+    };
+    struct IvrsWindow* windows = inventory->windows;
+    windows[0].memory = (const UBYTE*)&records;
+    windows[0].memory_count = 5;
+    windows[1].memory = (const UBYTE*)&extra;
+    windows[1].memory_count = 2;
+
+    struct IvrsPlan plan = {0};
+    CHECK(planIvrsCatalog(SysBase, hosts, inventory, &plan));
+    const struct IvrsMemory* rule = plan.routes[3].first->memory;
+    CHECK(rule && rule->first == 0x1000 && rule->last == 0x1fff && !rule->flags);
+    CHECK(!rule->first_device && rule->last_device == UINT16_MAX);
+    rule = rule->next;
+    CHECK(rule && rule->first == 0x2000 && rule->flags == IVRS_WRITE);
+    CHECK(rule->first_device == 15 && rule->last_device == 16);
+    rule = rule->next;
+    CHECK(rule && rule->first == 0x3000 && rule->flags == (IVRS_READ | IVRS_WRITE));
+    rule = rule->next;
+    CHECK(rule && rule->first == UINT64_C(0x100004003) && rule->last == UINT64_C(0x100005000));
+    CHECK(rule->flags == (IVRS_READ | IVRS_UNITY) && rule->first_device == 12);
+    rule = rule->next;
+    CHECK(rule && rule->first == UINT64_C(0x100005002) && rule->first == rule->last && !rule->next);
+
+    rule = plan.routes[1].first->memory;
+    CHECK(rule && !rule->flags && rule->next && rule->next->flags == IVRS_EXCLUSION);
+    CHECK(rule->next->first == 0x2000 && !rule->next->next);
+    freeIvrsPlan(SysBase, &plan);
+
+    // Distinct bytes on the same page still cannot carry different
+    // permissions, even if the rules name different aliases or formats.
+    extra[1][1] = IVRS_WRITE;
+    CHECK(!planIvrsCatalog(SysBase, hosts, inventory, &plan) && !plan.routes && !plan.count);
+    extra[1][17] = 0x60;
+    CHECK(planIvrsCatalog(SysBase, hosts, inventory, &plan));
+    freeIvrsPlan(SysBase, &plan);
+    extra[0][1] = IVRS_READ;
+    CHECK(!planIvrsCatalog(SysBase, hosts, inventory, &plan) && !plan.routes);
+    extra[0][1] = IVRS_EXCLUSION;
+    extra[1][20] = 0;
+    extra[1][17] = 0x10;
+    CHECK(!planIvrsCatalog(SysBase, hosts, inventory, &plan) && !plan.routes);
+
+    // An inclusive no-access endpoint can reach the last physical byte.
+    extra[1][1] = 0;
+    for (unsigned i = 16; i < 24; ++i) {
+        extra[1][i] = 0xff;
+    }
+    CHECK(planIvrsCatalog(SysBase, hosts, inventory, &plan));
+    rule = plan.routes[0].memory;
+    while (rule && rule->next) {
+        rule = rule->next;
+    }
+    CHECK(rule && rule->last == UINT64_MAX && !rule->flags);
+    freeIvrsPlan(SysBase, &plan);
+    extra[1][24] = 2;
+    CHECK(!planIvrsCatalog(SysBase, hosts, inventory, &plan) && !plan.routes);
+
+    windows[0].memory_count = 0;
+    windows[0].memory = NULL;
+    windows[1].memory_count = 0;
+    windows[1].memory = NULL;
+    return 0;
+}
+
 // The first and last functions share a requester absent from the catalog.
 // Two formats agree despite describing the direct entries differently.
 static int testRequesters(void)
@@ -54,6 +132,11 @@ static int testRequesters(void)
     freeIvrsPlan(SysBase, &plan);
     CHECK(!plan.count && !plan.routes);
 
+    int result = testMemory(&hosts, &inventory);
+    if (result) {
+        return result;
+    }
+
     // Incomplete or ambiguous coverage, malformed extended entries, different
     // aliases and disagreement about settings all invalidate the entire plan.
     static const UBYTE bad[][2] = {
@@ -75,9 +158,15 @@ static int testRequesters(void)
     windows[0].length = 8;
     windows[1].entries = split + 8;
     windows[1].length = 8;
+    static const UBYTE local[32] = {0x20, 0, 32, [24] = 1};
+    windows[1].memory = local;
+    windows[1].memory_count = 1;
     CHECK(planIvrsCatalog(SysBase, &hosts, &inventory, &plan));
     CHECK(plan.routes[1].window == windows && plan.routes[2].window == windows + 1);
+    CHECK(!plan.routes[1].memory && plan.routes[2].memory && plan.routes[3].memory);
     freeIvrsPlan(SysBase, &plan);
+    windows[1].memory_count = 0;
+    windows[1].memory = NULL;
 
     // Both aliases and their direct target must belong to one controller.
     windows[0].entries = entries;
@@ -157,6 +246,8 @@ int testIvrs(void)
     CHECK(matchIvrsWindows(&hosts, table, sizeof(table), windows, 2));
     CHECK(windows[0].physical == 0xfed80000 && windows[1].physical == windows[0].physical);
     CHECK(windows[0].type == 0x10 && windows[1].type == 0x11 && windows[1].capability == 64);
+    CHECK(windows[0].memory == table + 80 && windows[0].memory_count == 1);
+    CHECK(!windows[1].memory && !windows[1].memory_count);
     CHECK(!matchIvrsWindows(&hosts, table, sizeof(table), windows, 1));
     table[9]++;
     CHECK(!matchIvrsWindows(&hosts, table, sizeof(table), windows, 2));
@@ -166,7 +257,7 @@ int testIvrs(void)
     // exercises the corresponding record or PCI check.
     static const UBYTE bad[][2] = {
         {48, 0x15}, {50, 23}, {52, 1}, {54, 68}, {56, 1}, {64, 1},
-        {76, 2}, {77, 7}, {81, 1}, {86, 7}, {105, 0},
+        {76, 2}, {77, 7}, {81, 1}, {81, 16}, {86, 7}, {95, 1}, {105, 0},
         {112, 0x10}, {114, 45}, {118, 68}, {122, 0xe0}, {137, 0}, {152, 0x48}
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
