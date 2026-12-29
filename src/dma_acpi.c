@@ -115,18 +115,23 @@ static BOOL checkDmaTable(APTR DeviceTreeBase, APTR key, struct DmaInventory* in
         }
     }
 
-    if (signature == UINT32_C(0x444d4152)) { // DMAR
-        if (inventory->dmar || size < 48) {
+    if (signature == UINT32_C(0x444d4152) || signature == UINT32_C(0x49565253)) { // DMAR, IVRS
+        if (inventory->dmar || inventory->ivrs || size < 48) {
             return FALSE;
         }
-        inventory->dmar = key;
+
+        if (signature == UINT32_C(0x444d4152)) {
+            inventory->dmar = key;
+        } else {
+            inventory->ivrs = key;
+        }
     }
 
-    if (signature == UINT32_C(0x49565253) || // IVRS
-        signature == UINT32_C(0x494f5254) || signature == UINT32_C(0x56494f54) || // IORT, VIOT
-        signature == UINT32_C(0x52494d54)) {
+    if (signature == UINT32_C(0x494f5254) || signature == UINT32_C(0x56494f54) || // IORT, VIOT
+        signature == UINT32_C(0x52494d54)) { // RIMT
         return FALSE;
-    }                                        // RIMT
+    }
+
     if (signature != UINT32_C(0x46414353)) { // FACS has no checksum.
         UBYTE sum = 0;
 
@@ -375,7 +380,8 @@ BOOL checkDirectDma(APTR tree_base, APTR bridge, APTR* namespace_key)
 {
     // Neither _DMA nor dma-ranges describes active IOMMU translations.
     struct DmaInventory inventory;
-    if (!namespace_key || !readDmaInventory(tree_base, bridge, &inventory) || inventory.dmar) {
+    if (!namespace_key || !readDmaInventory(tree_base, bridge, &inventory) ||
+        inventory.dmar || inventory.ivrs) {
         return FALSE;
     }
 

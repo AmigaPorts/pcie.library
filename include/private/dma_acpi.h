@@ -6,11 +6,11 @@
 
 struct DmaInventory {
     APTR acpi;
-    APTR dmar;
+    APTR dmar, ivrs;
 };
 
-// Inspect the whole namespace. A DMAR node requires separate validation
-// and never permits direct DMA. Mixed or unsupported remappers fail.
+// Inspect the whole namespace. DMAR and IVRS require separate validation
+// and never permit direct DMA. Mixed or unsupported remappers fail.
 BOOL readDmaInventory(APTR tree_base, APTR bridge, struct DmaInventory* result);
 
 // Check for remapping before interpreting either source of fixed DMA windows.

@@ -168,6 +168,9 @@ target_compile_options(dmar_routes PRIVATE -O2 -m68040 -fomit-frame-pointer -Wal
 target_link_options(dmar_routes PRIVATE -m68040)
 
 add_executable(dmar_plan EXCLUDE_FROM_ALL
+    tests/ivrs.c
+    src/ivrs.c
+    src/ivrs_discovery.c
     tests/host_handoff.c
     src/host_handoff.c
     src/enumeration.c

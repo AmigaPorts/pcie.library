@@ -5,6 +5,7 @@
 extern struct ExecBase* SysBase;
 int testDmarState(void);
 int testPciHandoff(void);
+int testIvrs(void);
 
 #define CHECK(condition)        \
     do {                        \
@@ -115,5 +116,8 @@ done:
     if (!result) {
         result = testDmarState();
     }
-    return result ? result : testPciHandoff();
+    if (!result) {
+        result = testPciHandoff();
+    }
+    return result ? result : testIvrs();
 }
