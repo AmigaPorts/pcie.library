@@ -4,6 +4,7 @@
 
 extern struct ExecBase* SysBase;
 int testDmarState(void);
+int testPciHandoff(void);
 
 #define CHECK(condition)        \
     do {                        \
@@ -111,5 +112,8 @@ int main(void)
     CHECK(groups->next->next->reserved->first == UINT64_C(0x100002000));
 done:
     freeDmarGroups(SysBase, groups);
-    return result ? result : testDmarState();
+    if (!result) {
+        result = testDmarState();
+    }
+    return result ? result : testPciHandoff();
 }

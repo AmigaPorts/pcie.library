@@ -31,6 +31,12 @@ BOOL readPciHosts(struct ExecBase* exec_base, APTR tree_base, APTR root, struct 
 // intermediate allocations. No configuration writes, BAR probing or publication.
 BOOL discoverPciHosts(struct ExecBase* exec_base, APTR tree_base, APTR root, struct PciHosts* result);
 
+// Under the library semaphore, after driver stops and before vector or DMA
+// allocation. Reconcile all hosts with discovery without writing config space.
+// This cannot prove engine shutdown or drain posted writes and does not
+// authorize DMA or changes to the remapper.
+BOOL checkPciHandoff(const struct PciHosts* hosts);
+
 // Initialize all hosts' inbound maps together, using the described CPU cache
 // alignment and RAM. Start with empty DMA states. Failure rolls back all maps;
 // no device or buffer is exposed by this operation. Hold the library semaphore.

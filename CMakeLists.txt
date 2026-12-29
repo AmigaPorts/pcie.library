@@ -168,6 +168,11 @@ target_compile_options(dmar_routes PRIVATE -O2 -m68040 -fomit-frame-pointer -Wal
 target_link_options(dmar_routes PRIVATE -m68040)
 
 add_executable(dmar_plan EXCLUDE_FROM_ALL
+    tests/host_handoff.c
+    src/host_handoff.c
+    src/enumeration.c
+    src/probe.c
+    src/resource.c
     tests/dmar_plan.c
     tests/dmar_state.c
     src/dma_acpi.c

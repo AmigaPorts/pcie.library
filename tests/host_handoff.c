@@ -1,0 +1,112 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "host.h"
+#include "pci_memory.h"
+
+extern struct ExecBase* SysBase;
+
+#define CHECK(condition)        \
+    do {                        \
+        if (!(condition)) {     \
+            result = __LINE__;  \
+            goto done;          \
+        }                       \
+    } while (0)
+
+int testPciHandoff(void)
+{
+    const ULONG size = 1UL << 20;
+    UBYTE* bridge = allocatePciData(SysBase, 2 * size, TRUE);
+    if (!bridge) {
+        return __LINE__;
+    }
+
+    // One type 1 header and a second host with a multifunction endpoint.
+    // Mark unused slots and functions absent in the two ECAM windows.
+    UBYTE* endpoint = bridge + size;
+    for (ULONG offset = 0; offset < 2 * size; offset += 4096) {
+        bridge[offset] = 0xff;
+        bridge[offset + 1] = 0xff;
+    }
+
+    bridge[0] = endpoint[0] = 0x34;
+    bridge[1] = endpoint[1] = 0x12;
+    bridge[14] = 1;
+    endpoint[4] = 6;
+    endpoint[6] = 16;
+    endpoint[14] = 0x80;
+    endpoint[52] = 64;
+    endpoint[64] = 0x10;
+    endpoint[65] = 80;
+    endpoint[80] = 5;
+
+    struct PciHost second = {.config = {endpoint, size, 2, 2}};
+    struct PciHost first = {.next = &second, .config = {bridge, size, 0, 0}};
+    struct PciDevice child = {.config = &second.config, .info = {
+        .function = {.device = 0x200, .vendor_id = 0x1234, .header_type = 0x80}, .command = 6}};
+    struct PciDevice parent = {.next = &child, .config = &first.config,
+        .info.function = {.vendor_id = 0x1234, .header_type = 1}};
+    struct PciHosts hosts = {.first = &first, .catalog = {&parent, &child, 2}};
+    int result = 0;
+
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[4] = 2;
+    CHECK(!checkPciHandoff(&hosts));
+    child.board.owner = (struct Node*)&child;
+    CHECK(checkPciHandoff(&hosts));
+    CHECK(child.info.command == 6 && endpoint[4] == 2);
+    endpoint[4] = 6;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[4] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[4] = 2;
+    endpoint[74] = 0x20;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[74] = 0;
+    endpoint[82] = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[82] = 0;
+    endpoint[81] = 64;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[81] = 0;
+
+    // New function, configuration retry, removal and replacement.
+    endpoint[4096] = 0x34;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[4096] = 1;
+    endpoint[4097] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[4096] = endpoint[4097] = 0xff;
+    endpoint[0] = endpoint[1] = 0xff;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0] = 0x34;
+    endpoint[1] = 0x12;
+    endpoint[8] = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[8] = 0;
+    endpoint[14] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[14] = 0x80;
+
+    bridge[4] = 4;
+    CHECK(!checkPciHandoff(&hosts));
+    bridge[4] = 0;
+    bridge[25] = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    bridge[25] = 0;
+    --second.config.size;
+    CHECK(!checkPciHandoff(&hosts));
+    ++second.config.size;
+    --hosts.catalog.count;
+    CHECK(!checkPciHandoff(&hosts));
+    ++hosts.catalog.count;
+    child.interrupt_type = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    child.interrupt_type = 0;
+    hosts.shared_dma.allocations = (struct PciDmaAllocation*)&hosts;
+    CHECK(!checkPciHandoff(&hosts));
+    hosts.shared_dma.allocations = NULL;
+    CHECK(checkPciHandoff(&hosts));
+done:
+    freePciData(SysBase, bridge, 2 * size);
+    return result;
+}
