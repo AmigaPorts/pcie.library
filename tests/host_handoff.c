@@ -6,6 +6,8 @@
 #include "pci_memory.h"
 
 extern struct ExecBase* SysBase;
+int testDmarDrain(const struct PciHosts* hosts, const struct DmarUnit* units,
+    const struct DmarTimer* timer, UBYTE* page);
 
 #define CHECK(condition)        \
     do {                        \
@@ -105,8 +107,9 @@ int testPciHandoff(void)
         page[i] = 0x10;
         page[i + 9] = 2; // Three-level translation
         page[i + 10] = 47;
-        page[i + 11] = 8; // One fault record at 0x80
-        page[i + 17] = 6; // Invalidation pair at 0x60
+        page[i + 11] = 0x22; // One fault record at 0x220
+        page[i + 14] = 0xc0; // Read and write draining
+        page[i + 17] = i ? 0x0f : 0x24;
     }
 
     struct DmarGroup last = {.first = &child, .members = 1, .route.size = 4096, .route.requester = 0x200,
@@ -298,6 +301,10 @@ int testPciHandoff(void)
     CHECK(units->tables.size == 4096 && units->next->tables.size == 5 * 4096);
     CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
     CHECK(allocated == 2 && !released && units->tables.address && units->next->tables.address);
+    result = testDmarDrain(&hosts, units, &timer, page);
+    if (result) {
+        goto done;
+    }
 
     // Reusing the owner pointer must not revive the old driver's stop.
     CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));

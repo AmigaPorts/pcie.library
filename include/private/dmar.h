@@ -165,6 +165,15 @@ BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units
 BOOL prepareDmarRoots(struct ExecBase* exec_base, APTR tree_base, const struct PciHosts* hosts,
     struct DmarUnit* units, const struct DmarTimer* timers, ULONG count);
 
+// Before installing roots, with exclusive ownership of all controllers,
+// stopped drivers, stable timer routing and the library semaphore held.
+// Supply writable windows in unit list order. Discovery alone supplies
+// read-only windows and cannot authorize this operation. Limit each command
+// to polls completion reads. On failure keep masters stopped, including on
+// units already drained. Does not publish tables or authorize DMA.
+BOOL drainDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
+    const struct DmarTimer* timers, ULONG count, const struct DmarWindow* owned, ULONG windows, ULONG polls);
+
 BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, ULONG base, ULONG size);
 
 // Task context under the library semaphore. Supply a complete handoff
