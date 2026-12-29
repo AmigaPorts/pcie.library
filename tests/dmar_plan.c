@@ -3,6 +3,7 @@
 #include "host.h"
 
 extern struct ExecBase* SysBase;
+int testDmarState(void);
 
 #define CHECK(condition)        \
     do {                        \
@@ -110,5 +111,5 @@ int main(void)
     CHECK(groups->next->next->reserved->first == UINT64_C(0x100002000));
 done:
     freeDmarGroups(SysBase, groups);
-    return result;
+    return result ? result : testDmarState();
 }

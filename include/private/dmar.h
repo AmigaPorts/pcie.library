@@ -72,3 +72,24 @@ BOOL matchDmarWindows(const UBYTE* data, ULONG size, struct DmarWindow* windows,
 // Validate the device tree and bind all groups without reading registers.
 BOOL discoverDmarGroups(struct ExecBase* exec_base, APTR tree_base,
     const struct PciHosts* hosts, struct DmarGroup** groups);
+
+struct DmarState {
+    ULONG version, status, faults;
+    uint64_t capability, extended;
+};
+
+struct DmarUnit {
+    struct DmarUnit* next;
+    ULONG unit;
+    struct DmarWindow window;
+    struct DmarState state;
+    ULONG endpoint_masters, bridge_masters;
+};
+
+// Sample each distinct controller used by discoverDmarGroups. Keep the
+// catalog and register mappings stable under the same library semaphore.
+// A successful sample can describe active firmware. Even a zero status
+// and no enabled bus masters do not establish ownership or quiescence.
+// Start with an empty list. Failure leaves it empty.
+BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarGroup* groups, struct DmarUnit** result);
+void freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);
