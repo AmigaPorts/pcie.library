@@ -1,0 +1,213 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "dmar.h"
+
+// Intel VT-d sections 8.3, 8.3.1 and 8.4. The ACPI table is little endian
+// and records need not be aligned for the guest CPU.
+static ULONG word(const UBYTE* p)
+{
+    return p[0] | ((ULONG)p[1] << 8);
+}
+
+static ULONG dword(const UBYTE* p)
+{
+    return word(p) | (word(p + 2) << 16);
+}
+
+static uint64_t address(const UBYTE* p)
+{
+    return dword(p) | ((uint64_t)dword(p + 4) << 32);
+}
+
+struct DevicePath {
+    UBYTE root, last;
+    BOOL bridge;
+    unsigned depth;
+    UBYTE slots[256];
+};
+
+static BOOL devicePath(const struct PciConfig* config, const struct PciFunction* function,
+    const UWORD* parents, struct DevicePath* path)
+{
+    ULONG slot = function->device;
+    unsigned bus = slot >> 8;
+    unsigned header = function->header_type & 127;
+
+    if (header > 1 || bus < config->first_bus || bus > config->last_bus) {
+        return FALSE;
+    }
+
+    path->root = config->first_bus;
+    path->last = config->last_bus;
+    path->bridge = header == 1;
+    path->depth = 0;
+
+    // Store the endpoint first. Each step must reach a strictly lower bus.
+    for (;;) {
+        path->slots[path->depth++] = (UBYTE)slot;
+        if (bus == path->root) {
+            return TRUE;
+        }
+
+        slot = parents[bus];
+        unsigned primary = slot >> 8;
+
+        if (primary >= bus || primary < path->root) {
+            return FALSE;
+        }
+        bus = primary;
+    }
+}
+
+static BOOL matchScopes(const UBYTE* scope, ULONG remaining, const struct DevicePath* path,
+    BOOL include_all, BOOL* matched)
+{
+    *matched = FALSE;
+
+    while (remaining) {
+        if (remaining < 8 || scope[1] < 8 || scope[1] > remaining || (scope[1] & 1)) {
+            return FALSE;
+        }
+
+        unsigned type = scope[0], length = scope[1];
+        unsigned depth = (length - 6) / 2;
+        BOOL prefix = scope[5] == path->root;
+
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned device = scope[6 + 2 * i], function = scope[7 + 2 * i];
+            if (device > 31 || function > 7) {
+                return FALSE;
+            }
+            if (i < path->depth && path->slots[path->depth - 1 - i] != (device << 3 | function)) {
+                prefix = FALSE;
+            }
+        }
+
+        // I/O APIC, HPET and namespace source IDs are not PCI paths.
+        if (type == 1 || type == 2) {
+            // This host owns the complete bus interval. A scope starting
+            // inside it must name the root, never a downstream bus.
+            if (include_all || (scope[5] > path->root && scope[5] <= path->last)) {
+                return FALSE;
+            }
+            if (prefix && depth <= path->depth) {
+                // A subtree includes the named bridge and its descendants.
+                BOOL bridge = depth < path->depth || path->bridge;
+                if ((type == 2) != bridge) {
+                    return FALSE;
+                }
+                *matched = TRUE;
+            } else if (prefix && !path->bridge) {
+                // The firmware path continues beyond an endpoint.
+                return FALSE;
+            }
+        } else if (type < 3 || type > 5) {
+            return FALSE;
+        }
+
+        remaining -= length;
+        scope += length;
+    }
+    return TRUE;
+}
+
+BOOL resolveDmarDevice(const UBYTE* data, ULONG size, const struct PciConfig* config,
+    const struct PciFunction* function, const UWORD parents[256], struct DmarRoute* route,
+    BOOL (*reserve)(APTR, uint64_t, uint64_t), APTR context)
+{
+    struct DevicePath path;
+    if (!data || size < 48 || !config || !function || !parents || !route ||
+        data[0] != 'D' || data[1] != 'M' || data[2] != 'A' || data[3] != 'R' ||
+        dword(data + 4) != size || !devicePath(config, function, parents, &path)) {
+        return FALSE;
+    }
+
+    UBYTE sum = 0;
+    for (ULONG i = 0; i < size; ++i) {
+        sum += data[i];
+    }
+    if (sum) {
+        return FALSE;
+    }
+
+    struct DmarRoute selected = {0};
+    BOOL have_default = FALSE;
+    ULONG unit = 0, record = 0;
+
+    for (ULONG offset = 48; offset < size; ++record) {
+        const UBYTE* entry = data + offset;
+        if (size - offset < 4) {
+            return FALSE;
+        }
+        ULONG length = word(entry + 2);
+        if (length < 4 || length > size - offset) {
+            return FALSE;
+        }
+        offset += length;
+
+        BOOL matched;
+        if (word(entry) == 0) {
+            if (length < 16) {
+                return FALSE;
+            }
+            ULONG ordinal = unit++;
+            if (word(entry + 6)) {
+                continue;
+            }
+
+            BOOL all = entry[4] & 1;
+            ULONG bytes = 4096UL << (entry[5] & 15);
+            uint64_t base = address(entry + 8);
+
+            if (have_default || !base || (base & (bytes - 1)) || base > UINT64_MAX - bytes ||
+                (!all && length == 16) || !matchScopes(entry + 16, length - 16, &path, all, &matched)) {
+                return FALSE;
+            }
+            have_default = all;
+            if (matched && selected.size) {
+                return FALSE;
+            }
+            if (matched || (all && !selected.size)) {
+                selected = (struct DmarRoute){record, ordinal, bytes, base};
+            }
+        } else if (word(entry) == 1) {
+            if (length < 32) {
+                return FALSE;
+            }
+            if (word(entry + 6)) {
+                continue;
+            }
+
+            uint64_t first = address(entry + 8), last = address(entry + 16);
+            if (first >= last || (first & 4095) || (last & 4095) != 4095 || last == UINT64_MAX ||
+                !matchScopes(entry + 24, length - 24, &path, FALSE, &matched)) {
+                return FALSE;
+            }
+        }
+    }
+
+    if (!selected.size) {
+        return FALSE;
+    }
+
+    // RMRRs can precede their DRHD. Finish validating the entire inventory
+    // before notifying the caller, including for a catch-all unit.
+    if (reserve) {
+        for (ULONG offset = 48; offset < size;) {
+            const UBYTE* entry = data + offset;
+            ULONG length = word(entry + 2);
+            offset += length;
+            if (word(entry) != 1 || word(entry + 6)) {
+                continue;
+            }
+
+            BOOL matched;
+            if (!matchScopes(entry + 24, length - 24, &path, FALSE, &matched) ||
+                (matched && !reserve(context, address(entry + 8), address(entry + 16)))) {
+                return FALSE;
+            }
+        }
+    }
+
+    *route = selected;
+    return TRUE;
+}

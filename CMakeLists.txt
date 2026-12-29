@@ -162,6 +162,11 @@ target_link_options(pcie.library PRIVATE -nostdlib -nostartfiles -Wall -Wextra -
 target_compile_options(pcie.library PUBLIC $<$<COMPILE_LANGUAGE:C>:-O2 -m68040 -fomit-frame-pointer -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror>)
 bin_to_header(pcie.library)
 
+add_executable(dmar_routes EXCLUDE_FROM_ALL tests/dmar.c src/dmar.c)
+target_include_directories(dmar_routes PRIVATE include/private)
+target_compile_options(dmar_routes PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
+target_link_options(dmar_routes PRIVATE -m68040)
+
 add_executable(classic_dma EXCLUDE_FROM_ALL tests/classic_dma.c)
 add_dependencies(classic_dma pcie)
 target_link_libraries(classic_dma PRIVATE pcie)

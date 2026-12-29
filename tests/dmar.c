@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "dmar.h"
+#include <stddef.h>
+
+#define CHECK(condition)       \
+    do {                       \
+        if (!(condition)) {    \
+            return __LINE__;   \
+        }                      \
+    } while (0)
+
+// Segment zero starts at bus 2. Bridge 02:03.0 leads to bus 5 and
+// 05:04.1 leads to bus 7. Both children use the same local device number.
+static const struct PciConfig config = {.first_bus = 2, .last_bus = 7};
+static UWORD parents[256] = {[5] = 0x218, [7] = 0x521};
+static UBYTE dmar[] = {
+    [0] = 'D', 'M', 'A', 'R',
+    [8] = 1,
+    [36] = 47,
+    // Another segment's catch-all still occupies a register pair.
+    [48] = 0, 0, 16, 0, 1, 0, 1, 0, 0, 0, 1, 0xfe, 0, 0, 0, 0,
+    // Reserved region above 4 GiB for 07:04.1 only.
+    [64] = 1, 0, 36, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 1, 0, 0, 0,
+    0xff, 0x4f, 0, 0, 1, 0, 0, 0,
+    1, 12, 0, 0, 0, 2, 3, 0, 4, 1, 4, 1,
+    // Explicit ownership of the subtree starting at 05:04.1.
+    [100] = 0, 0, 26, 0, 0, 1, 0, 0, 0, 0, 2, 0xfe, 0, 0, 0, 0,
+    2, 10, 0, 0, 0, 2, 3, 0, 4, 1,
+    // Default owner for the remaining segment-zero devices.
+    [126] = 0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 3, 0xfe, 0, 0, 0, 0,
+    // Alternative explicit scope for 07:04.1 when extending the final DRHD.
+    [142] = 1, 12, 0, 0, 0, 2, 3, 0, 4, 1, 4, 1
+};
+
+static struct DmarRoute route;
+static unsigned calls;
+
+static BOOL reserve(APTR context, uint64_t first, uint64_t last)
+{
+    ++calls;
+    return context && first == UINT64_C(0x100002000) && last == UINT64_C(0x100004fff);
+}
+
+static void checksum(ULONG size)
+{
+    dmar[4] = size;
+    dmar[9] = 0;
+    for (ULONG i = 0; i < size; ++i) {
+        if (i != 9) {
+            dmar[9] -= dmar[i];
+        }
+    }
+}
+
+static BOOL resolve(ULONG slot, UBYTE header, ULONG size)
+{
+    struct PciFunction function = {.device = slot, .header_type = header};
+    return resolveDmarDevice(dmar, size, &config, &function, parents, &route, reserve, &calls);
+}
+
+int main(void)
+{
+    const ULONG size = 142;
+    checksum(size);
+    CHECK(resolve(0x721, 0x80, size) && calls == 1);
+    CHECK(route.unit == 1 && route.record == 2 && route.size == 8192 && route.physical == 0xfe020000);
+    CHECK(resolve(0x521, 1, size) && route.unit == 1 && calls == 1);
+    CHECK(resolve(0x720, 0, size) && route.unit == 1 && calls == 1);
+    CHECK(resolve(0x218, 1, size) && route.unit == 2 && route.record == 3 && calls == 1);
+    CHECK(resolve(0x520, 0, size) && route.unit == 2 && route.physical == 0xfe030000 && calls == 1);
+
+    // Checksum, unreachable buses, cycles, and unsupported header layouts.
+    ++dmar[9];
+    CHECK(!resolve(0x721, 0, size));
+    checksum(size);
+    CHECK(!resolve(0x721, 2, size) && !resolve(0x1721, 0, size));
+    parents[7] = 0xffff;
+    CHECK(!resolve(0x721, 0, size));
+    parents[7] = 0x721;
+    CHECK(!resolve(0x721, 0, size));
+    parents[7] = 0x521;
+
+    // A conflicting final record must fail before any reservation is emitted.
+    dmar[54] = 0;
+    checksum(size);
+    CHECK(!resolve(0x721, 0, size));
+    dmar[54] = 1;
+    dmar[116] = 1;
+    checksum(size);
+    CHECK(!resolve(0x721, 0, size));
+    dmar[116] = 2;
+
+    // The final unit cannot explicitly own a member of the previous subtree.
+    dmar[128] = 28;
+    dmar[130] = 0;
+    checksum(sizeof(dmar));
+    CHECK(!resolve(0x721, 0, sizeof(dmar)));
+    dmar[128] = 16;
+    dmar[130] = 1;
+
+    const UBYTE malformed[][2] = {
+        {66, 31}, {72, 1}, {80, 0}, {88, 6}, {89, 11}, {93, 5}, {98, 32}, {99, 8},
+        {102, 27}, {104, 1}, {109, 0x10}, {117, 12}, {128, 0}, {130, 0}
+    };
+    for (unsigned i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i) {
+        UBYTE* field = dmar + malformed[i][0];
+        UBYTE saved = *field;
+        *field = malformed[i][1];
+        checksum(size);
+        CHECK(!resolve(0x721, 0, size));
+        *field = saved;
+    }
+
+    CHECK(calls == 1 && route.unit == 2 && route.record == 3);
+    for (ULONG n = 48; n < size; ++n) {
+        checksum(n);
+        CHECK(!resolve(0x520, 0, n));
+    }
+    checksum(size);
+    struct PciFunction function = {.device = 0x721};
+    CHECK(!resolveDmarDevice(dmar, size, &config, &function, parents, &route, reserve, NULL));
+    CHECK(calls == 2 && route.unit == 2);
+
+    // Move the subtree to a different root. The RMRR still applies when
+    // the default unit owns the endpoint, or an explicit endpoint takes it.
+    dmar[121] = 8;
+    checksum(size);
+    CHECK(resolve(0x721, 0, size) && route.unit == 2 && calls == 3);
+    dmar[128] = 28;
+    dmar[130] = 0;
+    checksum(sizeof(dmar));
+    CHECK(resolve(0x721, 0, sizeof(dmar)) && route.unit == 2 && calls == 4);
+    CHECK(!resolve(0x720, 0, sizeof(dmar)) && calls == 4);
+    return 0;
+}
