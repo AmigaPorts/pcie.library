@@ -14,6 +14,13 @@ struct PciState {
     struct PciHosts hosts;
 };
 
+// Inspect a fresh, unpublished discoverPciHosts catalog once. Resolve routes
+// and firmware mappings without sizing writes, BAR placement or DMA setup.
+// Only resources_prepared devices have complete BAR data. Recheck live
+// reservations before using it. Success does not grant ownership or DMA.
+// Discard the private state on failure. needs_probe is set only on success.
+BOOL inspectPciCatalog(struct PciState* state, BOOL* needs_probe);
+
 // Initialize unpublished state before PCI clients run. Firmware-assigned
 // BAR consumers must be excluded; bus mastering is preserved throughout.
 // Resolve dependencies, ranges and IRQ descriptions before any BAR probes.

@@ -197,8 +197,13 @@ static BOOL probePendingDevices(struct PciState* state, BOOL candidates)
     return TRUE;
 }
 
-static BOOL prepareCatalog(struct PciState* state)
+BOOL inspectPciCatalog(struct PciState* state, BOOL* needs_probe)
 {
+    if (!state || !needs_probe || !state->tree_base || !state->root ||
+        !state->interrupt_base || !state->hosts.first) {
+        return FALSE;
+    }
+
     for (struct PciHost* host = state->hosts.first; host; host = host->next) {
         if (!readPciMemoryWindow(state->tree_base, host->key, &host->window)) {
             return FALSE;
@@ -227,7 +232,7 @@ static BOOL prepareCatalog(struct PciState* state)
 
     // A later function without firmware assignments may already report
     // outstanding requests. Check every host before the first sizing write.
-    BOOL needs_probe = FALSE;
+    BOOL pending = FALSE;
 
     for (struct PciDevice* device = state->hosts.catalog.first; device; device = device->next) {
         if (!device->resources_prepared) {
@@ -238,7 +243,7 @@ static BOOL prepareCatalog(struct PciState* state)
             }
 
             if (!device->resources_prepared) {
-                needs_probe = TRUE;
+                pending = TRUE;
             }
         }
     }
@@ -251,6 +256,18 @@ static BOOL prepareCatalog(struct PciState* state)
         if (!checkBarRequirements(state, device)) {
             return FALSE;
         }
+    }
+
+    *needs_probe = pending;
+    return TRUE;
+}
+
+static BOOL prepareCatalog(struct PciState* state)
+{
+    BOOL needs_probe;
+
+    if (!inspectPciCatalog(state, &needs_probe)) {
+        return FALSE;
     }
 
     // Measure inactive endpoints first. Once their mappings are known,
