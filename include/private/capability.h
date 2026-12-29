@@ -17,6 +17,10 @@ ULONG findExtCapability(const struct PciConfig* config, ULONG device, UWORD capa
 BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* offset);
 BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* offset);
 
+// PCIe only. Require ATS and PASID disabled and PRI disabled and stopped
+// when present. This cannot establish completion of posted writes.
+BOOL checkTranslationServices(const struct PciConfig* config, ULONG device);
+
 // For BAR requirements and probe status checks, require a unique match and return
 // the bytes up to the nearest higher header or the end of conventional
 // configuration space. Both outputs are zero when the capability is absent.

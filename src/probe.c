@@ -77,7 +77,8 @@ BOOL checkHandoffCapabilities(const struct PciConfig* config, ULONG device)
 {
     struct PciProbe function = {.config = config, .device = device};
 
-    return checkCapabilities(&function, TRUE);
+    return checkCapabilities(&function, TRUE) &&
+        (!function.device_status || checkTranslationServices(config, device));
 }
 
 // A failed read invalidates the probe. Retry once to recover a register

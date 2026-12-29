@@ -269,17 +269,20 @@ BOOL checkSataBar(const struct PciConfig* config, ULONG device, struct PciResour
     return checkBarRange(resources, selector - 4, end, complete);
 }
 
-// Public lookups stop at the first match. For sizing, check the entire
-// chain so another header cannot be mistaken for size data.
-static BOOL walkExtended(const struct PciConfig* config, ULONG device, UWORD capability,
-    ULONG* result, ULONG* visited, BOOL sizing)
+struct ExtendedCapability {
+    UWORD id, offset;
+};
+
+// Public lookups stop at the first match. For sizing and handoff, check
+// the whole chain before interpreting any capability-specific registers.
+static BOOL walkExtended(const struct PciConfig* config, ULONG device,
+    struct ExtendedCapability* wanted, unsigned count, ULONG* visited, BOOL unique)
 {
-    if (!result || !present(config, device)) {
+    if (!present(config, device)) {
         return FALSE;
     }
 
     ULONG offset = 0x100;
-    ULONG found = 0;
 
     while (offset) {
         if (offset < 0x100 || offset > 0xffc || (offset & 3) || seenHeader(visited, offset)) {
@@ -296,30 +299,30 @@ static BOOL walkExtended(const struct PciConfig* config, ULONG device, UWORD cap
         }
 
         if (!value || value == 0xffffffff) {
-            if (sizing && (value || offset != 0x100)) {
+            if (unique && (value || offset != 0x100)) {
                 return FALSE;
             }
 
             break;
         }
 
-        if ((value & 65535) == capability) {
-            if (!sizing) {
-                *result = offset;
-                return TRUE;
+        for (unsigned i = 0; i < count; ++i) {
+            if ((value & 65535) != wanted[i].id) {
+                continue;
             }
-
-            if (found || ((value >> 16) & 15) != 1) {
+            if (unique && (wanted[i].offset || ((value >> 16) & 15) != 1)) {
                 return FALSE;
             }
 
-            found = offset;
+            wanted[i].offset = offset;
+            if (!unique) {
+                return TRUE;
+            }
+            break;
         }
 
         offset = value >> 20;
     }
-
-    *result = found;
 
     return TRUE;
 }
@@ -327,7 +330,62 @@ static BOOL walkExtended(const struct PciConfig* config, ULONG device, UWORD cap
 BOOL readExtCapability(const struct PciConfig* config, ULONG device, UWORD capability, ULONG* result)
 {
     ULONG visited[32] = {0};
-    return walkExtended(config, device, capability, result, visited, FALSE);
+    struct ExtendedCapability entry = {.id = capability};
+    if (!result || !walkExtended(config, device, &entry, 1, visited, FALSE)) {
+        return FALSE;
+    }
+
+    *result = entry.offset;
+    return TRUE;
+}
+
+// PCI Express 4.0 sections 7.8.8 and 10.5.1-2. Leave any translation
+// services inherited from firmware untouched. A disabled PRI can still
+// have outstanding page requests until its Stopped bit is set.
+BOOL checkTranslationServices(const struct PciConfig* config, ULONG device)
+{
+    enum { ATS, PRI, PASID, COUNT };
+    struct ExtendedCapability entries[COUNT] = {
+        [ATS] = {.id = 0x0f}, [PRI] = {.id = 0x13}, [PASID] = {.id = 0x1b}
+    };
+    ULONG visited[32] = {0};
+    if (!walkExtended(config, device, entries, COUNT, visited, TRUE)) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < COUNT; ++i) {
+        ULONG offset = entries[i].offset;
+        if (!offset) {
+            continue;
+        }
+
+        unsigned bytes = i == PRI ? 16 : 8;
+        if (offset > 4096 - bytes) {
+            return FALSE;
+        }
+        for (unsigned j = 4; j < bytes; j += 4) {
+            if (seenHeader(visited, offset + j)) {
+                return FALSE;
+            }
+        }
+
+        ULONG value;
+        if (!readConfig(config, device, offset + 4, 4, &value)) {
+            return FALSE;
+        }
+        if (i == PRI) {
+            ULONG status = value >> 16;
+            if ((value & 3) || status == 0xffff || !(status & 0x100)) {
+                return FALSE;
+            }
+        } else {
+            ULONG control = value >> 16;
+            if (control & (i == ATS ? 0x8000 : 1)) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
 }
 
 BOOL readBarSizes(const struct PciConfig* config, ULONG device, UBYTE shifts[6])
@@ -346,10 +404,11 @@ BOOL readBarSizes(const struct PciConfig* config, ULONG device, UBYTE shifts[6])
     }
 
     ULONG visited[32] = {0};
-    ULONG offset;
-    if (!walkExtended(config, device, 0x15, &offset, visited, TRUE)) {
+    struct ExtendedCapability entry = {.id = 0x15};
+    if (!walkExtended(config, device, &entry, 1, visited, TRUE)) {
         return FALSE;
     }
+    ULONG offset = entry.offset;
     if (!offset) {
         return TRUE;
     }

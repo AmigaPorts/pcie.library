@@ -59,6 +59,68 @@ int testPciHandoff(void)
     CHECK(!checkPciHandoffStart(&hosts));
     child.resources_prepared = TRUE;
     CHECK(checkPciHandoffStart(&hosts));
+
+    // ATS -> PRI -> PASID, with a backward link. A disabled page
+    // request interface can still have outstanding requests.
+    endpoint[0x100] = 0x0f;
+    endpoint[0x102] = 1;
+    endpoint[0x103] = 0x14;
+    endpoint[0x140] = 0x13;
+    endpoint[0x142] = 1;
+    endpoint[0x143] = 0x12;
+    endpoint[0x120] = 0x1b;
+    endpoint[0x122] = 1;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x147] = 1;
+    CHECK(checkPciHandoffStart(&hosts));
+    endpoint[0x107] = 0x80;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x107] = 0;
+    endpoint[0x144] = 1;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x144] = 2;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x144] = 0;
+    endpoint[0x126] = 1;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x126] = 0;
+    endpoint[0x146] = endpoint[0x147] = 0xff;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x146] = 0;
+    endpoint[0x147] = 1;
+
+    // Check bounds against all headers, including ones encountered later.
+    endpoint[0x122] = 0x81;
+    endpoint[0x123] = 0x14;
+    endpoint[0x148] = 1;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x148] = 0;
+    endpoint[0x122] = 1;
+    endpoint[0x123] = 0;
+
+    // Only the first eight bytes of a 16-byte PRI fit at 0xff8.
+    // The control and Stopped fields alone would look valid there.
+    endpoint[0x102] = 0x81;
+    endpoint[0x103] = 0xff;
+    endpoint[0xff8] = 0x13;
+    endpoint[0xffa] = endpoint[0xfff] = 1;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0xff8] = endpoint[0xffa] = endpoint[0xfff] = 0;
+    endpoint[0x102] = 1;
+    endpoint[0xff0] = 0x13;
+    endpoint[0xff2] = endpoint[0xff7] = 1;
+    CHECK(checkPciHandoffStart(&hosts));
+    endpoint[0xff0] = endpoint[0xff2] = endpoint[0xff7] = 0;
+    endpoint[0x103] = 0x14;
+
+    endpoint[0x120] = 0x0f;
+    CHECK(!checkPciHandoffStart(&hosts));
+    CHECK(findExtCapability(&second.config, 0x200, 0x0f) == 0x100);
+    endpoint[0x120] = 0x1b;
+    endpoint[0x122] = 2;
+    CHECK(!checkPciHandoffStart(&hosts));
+    endpoint[0x122] = 1;
+    CHECK(checkPciHandoffStart(&hosts));
     child.board.owner = (struct Node*)&child;
     CHECK(!checkPciHandoffStart(&hosts));
     child.board.owner = NULL;
@@ -86,7 +148,16 @@ int testPciHandoff(void)
     endpoint[74] = 0x20;
     CHECK(!clearHandoffMaster(&child, 2) && endpoint[4] == 6 && !child.handoff_owner);
     endpoint[74] = 0;
+    endpoint[0x126] = 1;
+    CHECK(!clearHandoffMaster(&child, 2) && endpoint[4] == 6 && !child.handoff_owner);
+    endpoint[0x126] = 0;
     CHECK(clearHandoffMaster(&child, 2) && child.handoff_owner == owner);
+    endpoint[0x147] = 0;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x147] = 1;
+    endpoint[0x100] = endpoint[0x102] = endpoint[0x103] = 0;
+    endpoint[0x120] = endpoint[0x122] = 0;
+    endpoint[0x140] = endpoint[0x142] = endpoint[0x143] = endpoint[0x147] = 0;
     CHECK(!clearHandoffMaster(&child, 2));
     CHECK(!setCatalogOwner(&hosts.catalog, &child.board, owner));
     CHECK(checkPciHandoff(&hosts));
