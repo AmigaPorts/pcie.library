@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "dmar.h"
 #include "catalog.h"
+#include "host.h"
 #include "io.h"
 #include "pci_memory.h"
 
@@ -40,6 +41,21 @@ static BOOL readState(const struct DmarWindow* window, struct DmarState* state)
     return invalidation >= 0x50 && records >= 0x50 &&
         invalidation + 16 <= window->size && records + bytes <= window->size &&
         (invalidation + 16 <= records || records + bytes <= invalidation);
+}
+
+static BOOL sameStates(const struct DmarUnit* units)
+{
+    for (const struct DmarUnit* unit = units; unit; unit = unit->next) {
+        struct DmarState current;
+        const struct DmarState* saved = &unit->state;
+        if (!readState(&unit->window, &current) || current.version != saved->version ||
+            current.status != saved->status || current.faults != saved->faults ||
+            current.capability != saved->capability || current.extended != saved->extended) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
 }
 
 static BOOL checkDevices(const struct DmarGroup* group)
@@ -165,19 +181,23 @@ BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarPlan* plan, stru
             goto failed;
         }
     }
-    for (const struct DmarUnit* unit = pending; unit; unit = unit->next) {
-        struct DmarState current;
-        const struct DmarState* saved = &unit->state;
-        if (!readState(&unit->window, &current) || current.version != saved->version ||
-            current.status != saved->status || current.faults != saved->faults ||
-            current.capability != saved->capability || current.extended != saved->extended) {
-            goto failed;
-        }
+    if (!sameStates(pending)) {
+        goto failed;
     }
 
+    pending->catalog_first = plan->groups->first;
     *result = pending;
     return TRUE;
 failed:
     freeDmarUnits(SysBase, pending);
     return FALSE;
+}
+
+BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units)
+{
+    // The discovery catalog still records the original command. Only
+    // checkPciHandoff verifies the changed command against the live claim.
+    return hosts && units && units->catalog_first == hosts->catalog.first &&
+        checkPciHandoff(hosts) && sameStates(units) &&
+        checkPciHandoff(hosts) && sameStates(units);
 }

@@ -121,6 +121,7 @@ struct DmarState {
 
 struct DmarUnit {
     struct DmarUnit* next;
+    const struct PciDevice* catalog_first; // Set only on the complete sample's head
     ULONG unit;
     struct DmarWindow window;
     struct DmarState state;
@@ -136,3 +137,8 @@ struct DmarUnit {
 // Start with an empty list. Failure leaves it empty.
 BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarPlan* plan, struct DmarUnit** result);
 void freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);
+
+// Under the same semaphore, retain the original catalog and complete
+// pre-stop sample. Compare remapper state across the drivers' bus-master
+// clears. Unchanged state alone does not establish ownership or drain DMA.
+BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "host.h"
+#include "dmar.h"
 #include "capability.h"
 #include "probe.h"
 #include "pci_memory.h"
@@ -51,6 +52,7 @@ int testPciHandoff(void)
     struct PciDevice parent = {.next = &child, .config = &first.config,
         .info.function = {.vendor_id = 0x1234, .header_type = 1}};
     struct PciHosts hosts = {.first = &first, .catalog = {&parent, &child, 2}};
+    struct DmarUnit* units = NULL;
     int result = 0;
 
     parent.resources.count = 2;
@@ -59,6 +61,25 @@ int testPciHandoff(void)
     CHECK(!checkPciHandoffStart(&hosts));
     child.resources_prepared = TRUE;
     CHECK(checkPciHandoffStart(&hosts));
+
+    // Two idle remappers. Only the second serves the I/O APIC.
+    static UBYTE storage[3 * 4096];
+    UBYTE* page = (UBYTE*)(((uintptr_t)storage + 4095) & ~(uintptr_t)4095);
+    for (unsigned i = 0; i < 8192; i += 4096) {
+        page[i] = 0x10;
+        page[i + 11] = 8; // One fault record at 0x80
+        page[i + 17] = 6; // Invalidation pair at 0x60
+    }
+
+    struct DmarGroup last = {.first = &child, .members = 1, .route.size = 4096,
+        .registers = (ULONG)(uintptr_t)page};
+    struct DmarGroup group = {.next = &last, .first = &parent, .members = 1, .route.size = 4096,
+        .registers = last.registers};
+    struct DmarSource apic = {.type = DMAR_IOAPIC, .unit = 1, .size = 4096,
+        .registers = last.registers + 4096};
+    struct DmarPlan plan = {.groups = &group, .sources = &apic, .interrupts_checked = TRUE};
+    CHECK(sampleDmarUnits(SysBase, &plan, &units) && units && units->next);
+    CHECK(!checkDmarHandoff(&hosts, units));
 
     // ATS -> PRI -> PASID, with a backward link. A disabled page
     // request interface can still have outstanding requests.
@@ -161,11 +182,23 @@ int testPciHandoff(void)
     CHECK(!clearHandoffMaster(&child, 2));
     CHECK(!setCatalogOwner(&hosts.catalog, &child.board, owner));
     CHECK(checkPciHandoff(&hosts));
+    CHECK(checkDmarHandoff(&hosts, units));
+    CHECK(!checkDmarHandoff(&hosts, units->next));
+    struct DmarUnit* repeated = NULL;
+    CHECK(!sampleDmarUnits(SysBase, &plan, &repeated) && !repeated);
+    page[0x1f] = 0x80;
+    CHECK(!checkDmarHandoff(&hosts, units));
+    page[0x1f] = 0;
+    page[4096 + 0x34] = 2;
+    CHECK(!checkDmarHandoff(&hosts, units));
+    page[4096 + 0x34] = 0;
+    CHECK(checkDmarHandoff(&hosts, units));
 
     // Reusing the owner pointer must not revive the old driver's stop.
     CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));
     CHECK(setCatalogOwner(&hosts.catalog, &child.board, owner));
     CHECK(!checkPciHandoff(&hosts) && !child.handoff_owner);
+    CHECK(!checkDmarHandoff(&hosts, units));
     CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));
     CHECK(obtainCatalogCard(SysBase, &hosts.catalog, &child.board));
     endpoint[4] = 6;
@@ -309,6 +342,7 @@ int testPciHandoff(void)
     hosts.shared_dma.allocations = NULL;
     CHECK(checkPciHandoff(&hosts));
 done:
+    freeDmarUnits(SysBase, units);
     freePciData(SysBase, bridge, 2 * size);
     return result;
 }
