@@ -2,6 +2,7 @@
 #include "ivrs.h"
 #include "host.h"
 #include "capability.h"
+#include "pci_memory.h"
 
 // AMD 48882. ACPI structures are little endian and can be unaligned.
 static ULONG word(const UBYTE* p)
@@ -19,32 +20,37 @@ static uint64_t address(const UBYTE* p)
     return dword(p) | (uint64_t)dword(p + 4) << 32;
 }
 
-// Validate the variable-length tail before trusting the next structure.
-// This checks framing only. Routing and aliases require a separate pass.
+// A start entry and its inclusive end form one item. Both the framing
+// check and the requester lookup must advance past the same bytes.
+static ULONG entrySize(UBYTE type, const UBYTE* p, ULONG remaining)
+{
+    if (*p == 0xf0 && type == 0x40 && remaining >= 22) {
+        ULONG bytes = 22 + p[21];
+        return bytes <= remaining ? bytes : 0;
+    }
+
+    ULONG bytes = *p < 0x40 ? 4 : 8;
+    if (*p >= 0x80 || *p == 4 || remaining < bytes) {
+        return 0;
+    }
+    if (*p == 3 || *p == 0x43 || *p == 0x47) {
+        if (remaining < bytes + 4 || p[bytes] != 4 || word(p + bytes + 1) < word(p + 1)) {
+            return 0;
+        }
+        bytes += 4;
+    }
+    return bytes;
+}
+
 static BOOL validEntries(UBYTE type, const UBYTE* p, ULONG remaining)
 {
     BOOL hid = FALSE;
     while (remaining) {
-        ULONG bytes;
-        if (*p == 0xf0 && type == 0x40 && remaining >= 22) {
-            hid = TRUE;
-            bytes = 22 + p[21];
-        } else {
-            if (hid || *p >= 0x80 || *p == 4) {
-                return FALSE;
-            }
-            bytes = *p < 0x40 ? 4 : 8;
-            if (*p == 3 || *p == 0x43 || *p == 0x47) {
-                if (remaining < bytes + 4 || p[bytes] != 4 || word(p + bytes + 1) < word(p + 1)) {
-                    return FALSE;
-                }
-                bytes += 4;
-            }
-        }
-
-        if (bytes > remaining) {
+        ULONG bytes = entrySize(type, p, remaining);
+        if (!bytes || (hid && *p != 0xf0)) {
             return FALSE;
         }
+        hid = *p == 0xf0;
         remaining -= bytes;
         p += bytes;
     }
@@ -173,6 +179,8 @@ BOOL matchIvrsWindows(const struct PciHosts* hosts, const UBYTE* data, ULONG siz
             !matchWindow(entry, windows, unit, record)) {
             return FALSE;
         }
+        windows[unit].entries = entry + fixed;
+        windows[unit].length = length - fixed;
         ++unit;
     }
 
@@ -186,4 +194,200 @@ BOOL matchIvrsWindows(const struct PciHosts* hosts, const UBYTE* data, ULONG siz
         }
     }
     return TRUE;
+}
+
+// AMD 48882, IVHD device entries. Special interrupt sources and named
+// ACPI devices cannot supply a missing PCI function's coverage.
+struct IvrsMatch {
+    const struct IvrsWindow* window;
+    UWORD requester;
+    struct IvrsSetting setting;
+    BOOL alias;
+};
+
+static BOOL matchFunction(const struct IvrsWindow* window, UWORD device, struct IvrsMatch* match)
+{
+    if (!window->entries) {
+        return FALSE;
+    }
+
+    for (ULONG offset = 0; offset < window->length;) {
+        const UBYTE* p = window->entries + offset;
+        ULONG bytes = entrySize(window->type, p, window->length - offset);
+        if (!bytes) {
+            return FALSE;
+        }
+        offset += bytes;
+
+        BOOL alias = FALSE, ats_disabled = FALSE;
+        ULONG first = word(p + 1), last = first;
+        switch (*p) {
+            case 0:
+            case 0x40:
+            case 0x48:
+            case 0xf0:
+                continue;
+
+            case 1:
+                first = 0;
+                last = UINT16_MAX;
+                break;
+
+            case 2:
+            case 3:
+                break;
+
+            case 0x42:
+            case 0x43:
+                if (p[4] || p[7]) {
+                    return FALSE;
+                }
+                alias = TRUE;
+                break;
+
+            case 0x46:
+            case 0x47:
+                if (dword(p + 4) & 0x7fffffff) {
+                    return FALSE;
+                }
+                ats_disabled = p[7] != 0;
+                break;
+
+            default:
+                return FALSE;
+        }
+
+        if (*p == 3 || *p == 0x43 || *p == 0x47) {
+            last = word(p + bytes - 3);
+        }
+        if (device < first || device > last) {
+            continue;
+        }
+        if (match->window) {
+            return FALSE;
+        }
+
+        match->window = window;
+        match->requester = alias ? word(p + 5) : device;
+        match->alias = alias;
+        match->setting = (struct IvrsSetting){p[3], ats_disabled};
+    }
+    return TRUE;
+}
+
+// Require one controller and identical PCI routing in all its descriptions.
+// Do not fill holes in one IVHD with entries from another format.
+static BOOL lookupFunction(const struct IvrsInventory* inventory, UWORD device, struct IvrsMatch* result)
+{
+    struct IvrsMatch found = {0};
+    ULONG matches = 0;
+    for (ULONG i = 0; i < inventory->count; ++i) {
+        struct IvrsMatch item = {0};
+        if (!matchFunction(inventory->windows + i, device, &item)) {
+            return FALSE;
+        }
+        if (!item.window) {
+            continue;
+        }
+
+        if (found.window && (item.window->device != found.window->device ||
+            item.requester != found.requester || item.alias != found.alias ||
+            item.setting.flags != found.setting.flags || item.setting.ats_disabled != found.setting.ats_disabled)) {
+            return FALSE;
+        }
+        if (!found.window || item.window->type > found.window->type) {
+            found = item;
+        }
+        ++matches;
+    }
+
+    if (!found.window) {
+        return FALSE;
+    }
+    ULONG descriptions = 0;
+    for (ULONG i = 0; i < inventory->count; ++i) {
+        if (inventory->windows[i].device == found.window->device) {
+            ++descriptions;
+        }
+    }
+    if (matches != descriptions) {
+        return FALSE;
+    }
+
+    *result = found;
+    return TRUE;
+}
+
+void freeIvrsPlan(struct ExecBase* SysBase, struct IvrsPlan* plan)
+{
+    if (plan->routes) {
+        freePciData(SysBase, plan->routes, plan->count * sizeof(*plan->routes));
+        *plan = (struct IvrsPlan){0};
+    }
+}
+
+BOOL planIvrsCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
+    const struct IvrsInventory* inventory, struct IvrsPlan* result)
+{
+    if (!SysBase || !hosts || !hosts->first || !hosts->catalog.count ||
+        hosts->catalog.count > UINT32_MAX / sizeof(struct IvrsRoute) ||
+        !inventory || !inventory->windows || !inventory->count || !result || result->routes || result->count) {
+        return FALSE;
+    }
+
+    struct IvrsPlan pending = {.count = hosts->catalog.count};
+    pending.routes = allocatePciData(SysBase, pending.count * sizeof(*pending.routes), FALSE);
+    if (!pending.routes) {
+        return FALSE;
+    }
+
+    const struct PciDevice* device = hosts->catalog.first;
+    ULONG count = 0;
+    for (const struct PciHost* host = hosts->first; host; host = host->next) {
+        ULONG cursor = (ULONG)host->config.first_bus << 8;
+        while (device && device->config == &host->config) {
+            ULONG slot = device->info.function.device;
+            struct IvrsMatch function;
+            if (count >= pending.count || slot < cursor || (slot >> 8) > host->config.last_bus ||
+                !lookupFunction(inventory, slot, &function)) {
+                goto failed;
+            }
+            cursor = slot + 1;
+
+            // An alias target may be absent from the enumerated catalog.
+            // It must have a direct entry on this same IOMMU.
+            struct IvrsMatch source = function;
+            if (function.alias && (!lookupFunction(inventory, function.requester, &source) ||
+                source.alias || source.window != function.window)) {
+                goto failed;
+            }
+
+            struct IvrsRoute* route = pending.routes + count;
+            *route = (struct IvrsRoute){device, function.window, route, function.requester,
+                function.setting, source.setting};
+
+            for (ULONG i = 0; i < count; ++i) {
+                const struct IvrsRoute* prior = pending.routes + i;
+                if (prior->device->info.function.device == slot) {
+                    goto failed;
+                }
+                if (prior->requester == route->requester) {
+                    route->first = prior->first;
+                }
+            }
+
+            ++count;
+            device = device->next;
+        }
+    }
+
+    if (device || count != pending.count || pending.routes[count - 1].device != hosts->catalog.last) {
+        goto failed;
+    }
+
+    *result = pending;
+    return TRUE;
+failed:
+    freeIvrsPlan(SysBase, &pending);
+    return FALSE;
 }
