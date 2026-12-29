@@ -20,10 +20,10 @@ static BOOL readWindows(APTR DeviceTreeBase, APTR node, const UBYTE* indices,
     return TRUE;
 }
 
-BOOL discoverDmarGroups(struct ExecBase* SysBase, APTR DeviceTreeBase,
-    const struct PciHosts* hosts, struct DmarGroup** groups)
+BOOL discoverDmarPlan(struct ExecBase* SysBase, APTR DeviceTreeBase,
+    const struct PciHosts* hosts, struct DmarPlan* plan)
 {
-    if (!SysBase || !DeviceTreeBase || !hosts || !hosts->first || !groups || *groups) {
+    if (!SysBase || !DeviceTreeBase || !hosts || !hosts->first || !plan || plan->groups || plan->sources) {
         return FALSE;
     }
 
@@ -61,11 +61,11 @@ BOOL discoverDmarGroups(struct ExecBase* SysBase, APTR DeviceTreeBase,
         return FALSE;
     }
 
-    struct DmarGroup* pending = NULL;
+    struct DmarPlan pending = {0};
     BOOL valid = readWindows(DeviceTreeBase, node, records, windows, count) &&
         matchDmarWindows(data, size, windows, count) && planDmarCatalog(SysBase, hosts, data, size, &pending);
 
-    for (struct DmarGroup* group = pending; group; group = group->next) {
+    for (struct DmarGroup* group = pending.groups; group; group = group->next) {
         const struct DmarRoute* route = &group->route;
         if (route->unit >= count || route->record != windows[route->unit].record ||
             route->physical != windows[route->unit].physical || route->size != windows[route->unit].size) {
@@ -76,12 +76,21 @@ BOOL discoverDmarGroups(struct ExecBase* SysBase, APTR DeviceTreeBase,
         group->registers = windows[route->unit].base;
     }
 
+    for (struct DmarSource* source = pending.sources; source; source = source->next) {
+        if (source->unit >= count || source->record != windows[source->unit].record) {
+            valid = FALSE;
+            break;
+        }
+
+        source->registers = windows[source->unit].base;
+    }
+
     freePciData(SysBase, windows, count * sizeof(*windows));
     if (!valid) {
-        freeDmarGroups(SysBase, pending);
+        freeDmarPlan(SysBase, &pending);
         return FALSE;
     }
 
-    *groups = pending;
+    *plan = pending;
     return TRUE;
 }

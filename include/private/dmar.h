@@ -51,13 +51,29 @@ struct DmarGroup {
     ULONG registers; // Read-only guest address, zero until discovery succeeds
 };
 
-// Use the checked DMAR snapshot and the unmodified discoverPciHosts catalog.
-// Hold the library semaphore and keep the catalog stable until the list is
-// released. Start with an empty list. No configuration writes, controller
-// handoff or DMA authorization. Failure leaves the list empty.
+enum DmarSourceType { DMAR_IOAPIC = 3, DMAR_HPET = 4, DMAR_NAMESPACE = 5 };
+
+// Firmware identity is (type, number). A source ID need not be a PCI
+// function and several namespace devices can share one DMA engine.
+struct DmarSource {
+    struct DmarSource* next;
+    ULONG record, unit, registers;
+    UWORD requester;
+    UBYTE type, number;
+    const UBYTE* name; // Borrowed ANDD object name for namespace devices only
+};
+
+struct DmarPlan {
+    struct DmarGroup* groups;
+    struct DmarSource* sources;
+};
+
+// Hold the library semaphore and retain the DMAR snapshot and unmodified
+// discoverPciHosts catalog until release. Start empty. Failure leaves the
+// plan unchanged. No configuration writes, handoff or DMA authorization.
 BOOL planDmarCatalog(struct ExecBase* exec_base, const struct PciHosts* hosts,
-    const UBYTE* data, ULONG size, struct DmarGroup** groups);
-void freeDmarGroups(struct ExecBase* exec_base, struct DmarGroup* groups);
+    const UBYTE* data, ULONG size, struct DmarPlan* plan);
+void freeDmarPlan(struct ExecBase* exec_base, struct DmarPlan* plan);
 
 struct DmarWindow {
     ULONG record, base, size;
@@ -69,9 +85,9 @@ struct DmarWindow {
 BOOL matchDmarWindows(const UBYTE* data, ULONG size, struct DmarWindow* windows, ULONG count);
 
 // Classic PC only. The same lifetime rules as planDmarCatalog apply.
-// Validate the device tree and bind all groups without reading registers.
-BOOL discoverDmarGroups(struct ExecBase* exec_base, APTR tree_base,
-    const struct PciHosts* hosts, struct DmarGroup** groups);
+// Bind groups and firmware sources without reading controller registers.
+BOOL discoverDmarPlan(struct ExecBase* exec_base, APTR tree_base,
+    const struct PciHosts* hosts, struct DmarPlan* plan);
 
 struct DmarState {
     ULONG version, status, faults;
@@ -86,7 +102,7 @@ struct DmarUnit {
     ULONG endpoint_masters, bridge_masters;
 };
 
-// Sample each distinct controller used by discoverDmarGroups. Keep the
+// Sample only controllers with PCI groups in discoverDmarPlan. Keep the
 // catalog and register mappings stable under the same library semaphore.
 // A successful sample can describe active firmware. Even a zero status
 // and no enabled bus masters do not establish ownership or quiescence.

@@ -33,8 +33,15 @@ static BOOL readTopology(const struct PciCatalog* catalog, const struct PciConfi
     return TRUE;
 }
 
-void freeDmarGroups(struct ExecBase* SysBase, struct DmarGroup* groups)
+void freeDmarPlan(struct ExecBase* SysBase, struct DmarPlan* plan)
 {
+    while (plan->sources) {
+        struct DmarSource* source = plan->sources;
+        plan->sources = source->next;
+        freePciData(SysBase, source, sizeof(*source));
+    }
+
+    struct DmarGroup* groups = plan->groups;
     while (groups) {
         struct DmarGroup* next = groups->next;
         while (groups->reserved) {
@@ -46,6 +53,7 @@ void freeDmarGroups(struct ExecBase* SysBase, struct DmarGroup* groups)
         freePciData(SysBase, groups, sizeof(*groups));
         groups = next;
     }
+    plan->groups = NULL;
 }
 
 struct ReservationList {
@@ -94,15 +102,155 @@ static BOOL reserveRange(APTR context, uint64_t first, uint64_t last)
     return TRUE;
 }
 
-BOOL planDmarCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
-    const UBYTE* data, ULONG size, struct DmarGroup** groups)
+// VT-d 8.3.1. Only a multi-hop I/O APIC path needs bridge traversal.
+// Integrated sources can have a bus number outside every ECAM window.
+static BOOL sourceId(const struct PciHosts* hosts, const UBYTE* scope, UWORD* requester)
 {
-    if (!SysBase || !hosts || !hosts->first || !hosts->catalog.count || !data || !groups || *groups) {
+    unsigned bus = scope[5];
+    unsigned last = scope[1] - 2;
+    if (last > 6) {
+        const struct PciHost* host = hosts->first;
+        while (host && host->config.first_bus != bus) {
+            host = host->next;
+        }
+
+        UWORD parents[256];
+        UBYTE ends[256];
+        if (scope[0] != DMAR_IOAPIC || !host ||
+            !readPciParents(&hosts->catalog, &host->config, parents, ends)) {
+            return FALSE;
+        }
+
+        for (unsigned i = 6; i < last; i += 2) {
+            unsigned bridge = bus << 8 | scope[i] << 3 | scope[i + 1];
+            do {
+                if (++bus > host->config.last_bus) {
+                    return FALSE;
+                }
+            } while (parents[bus] != bridge);
+        }
+    }
+
+    *requester = bus << 8 | scope[last] << 3 | scope[last + 1];
+    return TRUE;
+}
+
+static ULONG word(const UBYTE* p)
+{
+    return p[0] | (ULONG)p[1] << 8;
+}
+
+// resolveDmarDevice has checked every record boundary and segment-zero
+// scope, including each path pair. Collect sources once per table, even
+// for DRHDs that have no matching PCI function.
+static BOOL planSources(struct ExecBase* SysBase, const struct PciHosts* hosts,
+    const UBYTE* data, ULONG size, struct DmarPlan* plan)
+{
+    struct DmarSource** tail = &plan->sources;
+    ULONG record = 0, unit = 0;
+    for (ULONG offset = 48; offset < size; ++record) {
+        const UBYTE* entry = data + offset;
+        ULONG type = word(entry), length = word(entry + 2);
+        offset += length;
+
+        if (type > 1) {
+            continue;
+        }
+
+        ULONG ordinal = unit;
+        if (!type) {
+            ++unit;
+        }
+        if (word(entry + 6)) {
+            continue;
+        }
+
+        for (const UBYTE* scope = entry + (type ? 24 : 16); scope < entry + length; scope += scope[1]) {
+            if (scope[0] < DMAR_IOAPIC) {
+                continue;
+            }
+
+            // Only PCI groups have an RMRR union. Never silently lose a
+            // reservation for an engine outside those groups.
+            UWORD requester;
+            if (type || !sourceId(hosts, scope, &requester)) {
+                return FALSE;
+            }
+
+            for (const struct DmarSource* prior = plan->sources; prior; prior = prior->next) {
+                if ((prior->type == scope[0] && prior->number == scope[4]) ||
+                    (prior->requester == requester && prior->unit != ordinal)) {
+                    return FALSE;
+                }
+            }
+
+            for (const struct DmarGroup* group = plan->groups; group; group = group->next) {
+                if (group->route.requester == requester && group->route.unit != ordinal) {
+                    return FALSE;
+                }
+            }
+
+            struct DmarSource* source = allocatePciData(SysBase, sizeof(*source), TRUE);
+            if (!source) {
+                return FALSE;
+            }
+
+            source->record = record;
+            source->unit = ordinal;
+            source->requester = requester;
+            source->type = scope[0];
+            source->number = scope[4];
+            *tail = source;
+            tail = &source->next;
+        }
+    }
+
+    // ANDD declarations may precede or follow the referencing DRHD.
+    for (ULONG offset = 48; offset < size;) {
+        const UBYTE* entry = data + offset;
+        ULONG length = word(entry + 2);
+        offset += length;
+        if (word(entry) != 4) {
+            continue;
+        }
+
+        if (length < 11 || entry[8] != '\\' || entry[length - 1]) {
+            return FALSE;
+        }
+        for (ULONG i = 9; i < length - 1; ++i) {
+            if (!entry[i] || entry[i] > 127) {
+                return FALSE;
+            }
+        }
+
+        struct DmarSource* source = plan->sources;
+        while (source && (source->type != DMAR_NAMESPACE || source->number != entry[7])) {
+            source = source->next;
+        }
+        if (!source || source->name) {
+            return FALSE;
+        }
+        source->name = entry + 8;
+    }
+
+    for (const struct DmarSource* source = plan->sources; source; source = source->next) {
+        if (source->type == DMAR_NAMESPACE && !source->name) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+BOOL planDmarCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
+    const UBYTE* data, ULONG size, struct DmarPlan* plan)
+{
+    if (!SysBase || !hosts || !hosts->first || !hosts->catalog.count || !data ||
+        !plan || plan->groups || plan->sources) {
         return FALSE;
     }
 
-    struct DmarGroup* pending = NULL;
-    struct DmarGroup** tail = &pending;
+    struct DmarPlan pending = {0};
+    struct DmarGroup** tail = &pending.groups;
     const struct PciDevice* device = hosts->catalog.first;
     ULONG count = 0, expected = 0, exact = 0;
 
@@ -164,13 +312,14 @@ BOOL planDmarCatalog(struct ExecBase* SysBase, const struct PciHosts* hosts,
         }
     }
 
-    if (device || count != hosts->catalog.count || exact != expected) {
+    if (device || count != hosts->catalog.count || exact != expected ||
+        !planSources(SysBase, hosts, data, size, &pending)) {
         goto failed;
     }
 
-    *groups = pending;
+    *plan = pending;
     return TRUE;
 failed:
-    freeDmarGroups(SysBase, pending);
+    freeDmarPlan(SysBase, &pending);
     return FALSE;
 }
