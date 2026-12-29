@@ -167,6 +167,22 @@ target_include_directories(dmar_routes PRIVATE include/private)
 target_compile_options(dmar_routes PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
 target_link_options(dmar_routes PRIVATE -m68040)
 
+add_executable(dmar_plan EXCLUDE_FROM_ALL
+    tests/dmar_plan.c
+    src/dmar_plan.c
+    src/dmar.c
+    src/config.c
+    src/capability.c
+    src/routing.c
+    src/interrupt.c
+    src/devicetree_interrupt.c
+    src/devicetree_address.c
+)
+target_include_directories(dmar_plan PRIVATE include/private)
+target_link_libraries(dmar_plan PRIVATE pcie devicetree interrupt)
+target_compile_options(dmar_plan PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
+target_link_options(dmar_plan PRIVATE -m68040)
+
 add_executable(classic_dma EXCLUDE_FROM_ALL tests/classic_dma.c)
 add_dependencies(classic_dma pcie)
 target_link_libraries(classic_dma PRIVATE pcie)
