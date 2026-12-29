@@ -20,6 +20,24 @@ static BOOL readWindows(APTR DeviceTreeBase, APTR node, const UBYTE* indices,
     return TRUE;
 }
 
+// readDmaInventory has validated the complete table set and checksums.
+// Match by the payload, since the acpi,signature label is optional.
+static BOOL checkInterrupts(APTR DeviceTreeBase, APTR node, BOOL remapping, struct DmarPlan* plan)
+{
+    struct DmarInterrupts ids = {0};
+    APTR tables = DT_GetParent(node);
+    APTR key = NULL;
+
+    while ((key = dtFindCompatible(DeviceTreeBase, tables, key, "acpi,table"))) {
+        APTR table = DT_FindProperty(key, (CONST_STRPTR)"acpi,table");
+        if (!table || !collectDmarInterrupts(&ids, DT_GetPropValue(table), DT_GetPropLen(table))) {
+            return FALSE;
+        }
+    }
+
+    return matchDmarInterrupts(&ids, remapping, plan);
+}
+
 BOOL discoverDmarPlan(struct ExecBase* SysBase, APTR DeviceTreeBase,
     const struct PciHosts* hosts, struct DmarPlan* plan)
 {
@@ -86,7 +104,7 @@ BOOL discoverDmarPlan(struct ExecBase* SysBase, APTR DeviceTreeBase,
     }
 
     freePciData(SysBase, windows, count * sizeof(*windows));
-    if (!valid) {
+    if (!valid || !checkInterrupts(DeviceTreeBase, node, data[37] & 1, &pending)) {
         freeDmarPlan(SysBase, &pending);
         return FALSE;
     }

@@ -42,6 +42,101 @@ static BOOL validRegisterBase(uint64_t base, ULONG bytes)
     return base && !(base & (bytes - 1)) && base <= UINT64_MAX - bytes;
 }
 
+static BOOL addId(ULONG* ids, UBYTE number)
+{
+    ULONG bit = 1UL << (number & 31);
+    if (ids[number >> 5] & bit) {
+        return FALSE;
+    }
+
+    ids[number >> 5] |= bit;
+    return TRUE;
+}
+
+BOOL collectDmarInterrupts(struct DmarInterrupts* ids, const UBYTE* data, ULONG size)
+{
+    if (!ids || !data || size < 36 || dword(data + 4) != size) {
+        return FALSE;
+    }
+
+    if (dword(data) == UINT32_C(0x54455048)) { // HPET
+        // HPET 1.0a section 3.2.4. The number is independent of the
+        // block ID and of the order of the tables in the device tree.
+        if (size < 56 || data[8] != 1 || data[40] || data[42]) {
+            return FALSE;
+        }
+
+        uint64_t base = address(data + 44);
+        return base && !(base & 1023) && base <= UINT64_MAX - 0x4ff && addId(ids->hpets, data[52]);
+    }
+
+    if (dword(data) != UINT32_C(0x43495041)) { // APIC
+        return TRUE;
+    }
+    if (ids->madt || size < 44) {
+        return FALSE;
+    }
+
+    // ACPI 5.2.12 allows the same controller to be described once in
+    // each format. Only its enumeration ID matters for VT-d matching.
+    ULONG sapics[8] = {0};
+    for (ULONG offset = 44; offset < size;) {
+        const UBYTE* entry = data + offset;
+        if (size - offset < 2 || entry[1] < 2 || entry[1] > size - offset) {
+            return FALSE;
+        }
+        if (entry[0] == 1 && (entry[1] < 12 || !addId(ids->ioapics, entry[2]))) {
+            return FALSE;
+        }
+        if (entry[0] == 6 && (entry[1] < 16 || !addId(sapics, entry[2]))) {
+            return FALSE;
+        }
+        offset += entry[1];
+    }
+
+    for (unsigned i = 0; i < 8; ++i) {
+        ids->ioapics[i] |= sapics[i];
+    }
+    ids->madt = TRUE;
+    return TRUE;
+}
+
+// VT-d 8.3.1.1 and 8.3.1.2. Every explicit scope needs a firmware
+// identity. With INTR_REMAP, every I/O APIC also needs an explicit scope,
+// even on an INCLUDE_PCI_ALL unit. Only MSI-capable HPETs require one.
+BOOL matchDmarInterrupts(const struct DmarInterrupts* ids, BOOL remapping, struct DmarPlan* plan)
+{
+    if (!ids || !plan || (remapping && !ids->madt)) {
+        return FALSE;
+    }
+
+    struct DmarInterrupts remaining = *ids;
+    for (const struct DmarSource* source = plan->sources; source; source = source->next) {
+        if (source->type == DMAR_NAMESPACE) {
+            continue;
+        }
+
+        ULONG* mask = source->type == DMAR_IOAPIC ? remaining.ioapics : remaining.hpets;
+        unsigned index = source->number >> 5;
+        ULONG bit = 1UL << (source->number & 31);
+        if (!(mask[index] & bit)) {
+            return FALSE;
+        }
+        mask[index] &= ~bit;
+    }
+
+    for (unsigned i = 0; i < 8; ++i) {
+        if (remapping && remaining.ioapics[i]) {
+            return FALSE;
+        }
+    }
+
+    for (unsigned i = 0; i < 8; ++i) {
+        plan->unscoped_hpet[i] = remaining.hpets[i];
+    }
+    return TRUE;
+}
+
 BOOL matchDmarWindows(const UBYTE* data, ULONG size, struct DmarWindow* windows, ULONG count)
 {
     if (!windows || !count || !validTable(data, size)) {

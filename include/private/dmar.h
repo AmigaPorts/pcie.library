@@ -66,7 +66,20 @@ struct DmarSource {
 struct DmarPlan {
     struct DmarGroup* groups;
     struct DmarSource* sources;
+    // Set by discovery only. Bit n means HPET n exists but has no scope.
+    // Its comparators' MSI capabilities cannot be inferred from ACPI.
+    ULONG unscoped_hpet[8];
 };
+
+struct DmarInterrupts {
+    ULONG ioapics[8], hpets[8];
+    BOOL madt;
+};
+
+// Collect the 8-bit firmware identifiers from the checked ACPI table set.
+// Start with zeroed scratch storage and discard it on any error.
+BOOL collectDmarInterrupts(struct DmarInterrupts* ids, const UBYTE* data, ULONG size);
+BOOL matchDmarInterrupts(const struct DmarInterrupts* ids, BOOL remapping, struct DmarPlan* plan);
 
 // Hold the library semaphore and retain the DMAR snapshot and unmodified
 // discoverPciHosts catalog until release. Start empty. Failure leaves the

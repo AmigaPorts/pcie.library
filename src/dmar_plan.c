@@ -53,7 +53,7 @@ void freeDmarPlan(struct ExecBase* SysBase, struct DmarPlan* plan)
         freePciData(SysBase, groups, sizeof(*groups));
         groups = next;
     }
-    plan->groups = NULL;
+    *plan = (struct DmarPlan){0};
 }
 
 struct ReservationList {

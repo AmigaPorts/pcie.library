@@ -61,6 +61,65 @@ static BOOL resolve(ULONG slot, UBYTE header, ULONG size)
     return resolveDmarDevice(dmar, size, &config, &function, &topology, &route, reserve, &calls);
 }
 
+static int testInterrupts(void)
+{
+    // Collected after ACPI checksum validation. ID 31 is described in
+    // both formats. ID 255 has only an I/O SAPIC record.
+    UBYTE madt[88] = {
+        'A', 'P', 'I', 'C', 88, [8] = 3,
+        [44] = 1, 12, 31, [56] = 6, 16, 31, [72] = 6, 16, 255
+    };
+    UBYTE hpet[56] = {'H', 'P', 'E', 'T', 56, [8] = 1, [46] = 0xd0, 0xfe, [52] = 32};
+    struct DmarSource timer = {.type = DMAR_HPET, .number = 32};
+    struct DmarSource first = {.next = &timer, .type = DMAR_IOAPIC, .number = 31};
+    struct DmarSource second = {.next = &first, .type = DMAR_IOAPIC, .number = 255};
+    struct DmarPlan plan = {.sources = &second};
+    struct DmarInterrupts ids = {0};
+
+    CHECK(!matchDmarInterrupts(&ids, TRUE, &plan));
+    CHECK(collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
+    hpet[52] = 0;
+    CHECK(collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
+    CHECK(!matchDmarInterrupts(&ids, FALSE, &plan));
+    CHECK(collectDmarInterrupts(&ids, madt, sizeof(madt)));
+    CHECK(matchDmarInterrupts(&ids, TRUE, &plan));
+    CHECK(plan.unscoped_hpet[0] == 1 && !plan.unscoped_hpet[1]);
+
+    // Without interrupt remapping, an unlisted I/O APIC is allowed.
+    // Explicit scopes still have to match, regardless of INTR_REMAP.
+    plan.sources = &first;
+    CHECK(matchDmarInterrupts(&ids, FALSE, &plan));
+    CHECK(!matchDmarInterrupts(&ids, TRUE, &plan));
+    timer.number = 31;
+    CHECK(!matchDmarInterrupts(&ids, FALSE, &plan));
+    CHECK(plan.unscoped_hpet[0] == 1 && !plan.unscoped_hpet[1]);
+    first.number = 32;
+    timer.number = 0;
+    CHECK(!matchDmarInterrupts(&ids, FALSE, &plan));
+    CHECK(!collectDmarInterrupts(&ids, madt, sizeof(madt)));
+    CHECK(!collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
+
+    const UBYTE malformed[][2] = {
+        {45, 0}, {45, 11}, {57, 15}, {73, 17}, {74, 31}, {56, 1}
+    };
+    for (unsigned i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i) {
+        UBYTE* field = madt + malformed[i][0];
+        UBYTE saved = *field;
+        *field = malformed[i][1];
+        ids = (struct DmarInterrupts){0};
+        CHECK(!collectDmarInterrupts(&ids, madt, sizeof(madt)));
+        *field = saved;
+    }
+
+    ids = (struct DmarInterrupts){0};
+    hpet[40] = 1;
+    CHECK(!collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
+    hpet[40] = 0;
+    hpet[44] = 1;
+    CHECK(!collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
+    return 0;
+}
+
 int main(void)
 {
     const ULONG size = 142;
@@ -179,5 +238,5 @@ int main(void)
     CHECK(resolve(0x721, 0, sizeof(dmar)) && route.unit == 2 && calls == 4);
     CHECK(!route.shared && route.requester == 0x721);
     CHECK(!resolve(0x720, 0, sizeof(dmar)) && calls == 4);
-    return 0;
+    return testInterrupts();
 }
