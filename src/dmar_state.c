@@ -80,6 +80,7 @@ void freeDmarUnits(struct ExecBase* SysBase, struct DmarUnit* units)
 {
     while (units) {
         struct DmarUnit* next = units->next;
+        freeDmarPages(SysBase, &units->tables);
         freePciData(SysBase, units, sizeof(*units));
         units = next;
     }
@@ -228,4 +229,41 @@ BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units
         units->handoff->groups->first == hosts->catalog.first && checkDmarTimers(units->handoff, timers, count) &&
         checkPciHandoff(hosts) && sameStates(units) &&
         checkPciHandoff(hosts) && sameStates(units);
+}
+
+BOOL prepareDmarRoots(struct ExecBase* SysBase, APTR tree_base, const struct PciHosts* hosts,
+    struct DmarUnit* units, const struct DmarTimer* timers, ULONG count)
+{
+    // Check the whole list before taking ownership of any allocation.
+    // A repeated call must never discard an earlier set of tables.
+    for (const struct DmarUnit* unit = units; unit; unit = unit->next) {
+        if (unit->tables.address || unit->tables.physical || unit->tables.size) {
+            return FALSE;
+        }
+    }
+
+    if (!SysBase || !tree_base || !checkDmarHandoff(hosts, units, timers, count)) {
+        return FALSE;
+    }
+
+    for (struct DmarUnit* unit = units; unit; unit = unit->next) {
+        struct DmarLayout layout;
+        if (!planDmarTables(units, unit, &layout) ||
+            !allocateDmarPages(SysBase, tree_base, units, layout.pages, &unit->tables) ||
+            !buildDmarTables(units, unit, &unit->tables)) {
+            goto failed;
+        }
+    }
+
+    // Building a large reserved region can take time. Recheck all stopped
+    // claims and controller observations before retaining any of the roots.
+    if (checkDmarHandoff(hosts, units, timers, count)) {
+        return TRUE;
+    }
+
+failed:
+    for (struct DmarUnit* unit = units; unit; unit = unit->next) {
+        freeDmarPages(SysBase, &unit->tables);
+    }
+    return FALSE;
 }

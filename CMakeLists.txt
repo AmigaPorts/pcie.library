@@ -200,7 +200,8 @@ add_executable(dmar_plan EXCLUDE_FROM_ALL
 target_include_directories(dmar_plan PRIVATE include/private)
 target_link_libraries(dmar_plan PRIVATE pcie devicetree interrupt)
 target_compile_options(dmar_plan PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
-target_link_options(dmar_plan PRIVATE -m68040)
+target_link_options(dmar_plan PRIVATE -m68040
+    -Wl,--wrap=allocateDmarPages,--wrap=freeDmarPages)
 
 add_executable(classic_dma EXCLUDE_FROM_ALL tests/classic_dma.c)
 add_dependencies(classic_dma pcie)

@@ -15,6 +15,41 @@ extern struct ExecBase* SysBase;
         }                       \
     } while (0)
 
+// The handoff fixture has no device tree. Substitute only page storage
+// so the second allocation can fail after the first root is complete.
+static UBYTE storage[7 * 4096];
+static unsigned allocated, released, fail_at;
+static UBYTE* change;
+
+BOOL __wrap_allocateDmarPages(struct ExecBase* exec, APTR tree, const struct DmarUnit* units,
+    ULONG count, struct DmarPages* result)
+{
+    if (exec != SysBase || tree != storage || !units->handoff || result->address ||
+        allocated == fail_at || allocated >= 2 || !count || count > (allocated ? 5U : 1U)) {
+        return FALSE;
+    }
+
+    UBYTE* root = (UBYTE*)(((uintptr_t)storage + 4095) & ~(uintptr_t)4095);
+    UBYTE* address = root + allocated * 4096;
+    for (ULONG i = 0; i < count * 4096; ++i) {
+        address[i] = 0;
+    }
+    *result = (struct DmarPages){address, 0x1000000 + allocated * 4096, count * 4096};
+    ++allocated;
+    if (allocated == 2 && change) {
+        *change = 2;
+    }
+    return TRUE;
+}
+
+void __wrap_freeDmarPages(struct ExecBase* exec, struct DmarPages* pages)
+{
+    if (exec == SysBase && pages->address) {
+        ++released;
+        *pages = (struct DmarPages){0};
+    }
+}
+
 int testPciHandoff(void)
 {
     const ULONG size = 1UL << 20;
@@ -64,22 +99,24 @@ int testPciHandoff(void)
     CHECK(checkPciHandoffStart(&hosts));
 
     // Two idle remappers. Only the second serves the I/O APIC.
-    static UBYTE storage[3 * 4096];
-    UBYTE* page = (UBYTE*)(((uintptr_t)storage + 4095) & ~(uintptr_t)4095);
+    static UBYTE registers[3 * 4096];
+    UBYTE* page = (UBYTE*)(((uintptr_t)registers + 4095) & ~(uintptr_t)4095);
     for (unsigned i = 0; i < 8192; i += 4096) {
         page[i] = 0x10;
+        page[i + 9] = 2; // Three-level translation
+        page[i + 10] = 47;
         page[i + 11] = 8; // One fault record at 0x80
         page[i + 17] = 6; // Invalidation pair at 0x60
     }
 
-    struct DmarGroup last = {.first = &child, .members = 1, .route.size = 4096,
+    struct DmarGroup last = {.first = &child, .members = 1, .route.size = 4096, .route.requester = 0x200,
         .registers = (ULONG)(uintptr_t)page};
     struct DmarGroup group = {.next = &last, .first = &parent, .members = 1, .route.size = 4096,
         .registers = last.registers};
     struct DmarSource apic = {.type = DMAR_IOAPIC, .unit = 1, .size = 4096,
         .registers = last.registers + 4096};
     struct DmarPlan plan = {.groups = &group, .sources = &apic, .interrupts_checked = TRUE,
-        .interrupt_remapping = TRUE, .unscoped_hpet = {1}};
+        .interrupt_remapping = TRUE, .unscoped_hpet = {1}, .host_width = 48};
     struct DmarTimer timer = {0};
     CHECK(!beginDmarHandoff(SysBase, &hosts, &plan, NULL, 0, &units) && !units);
     timer.capable = 1;
@@ -221,6 +258,46 @@ int testPciHandoff(void)
     CHECK(!checkDmarHandoff(&hosts, units, &timer, 1));
     page[4096 + 0x34] = 0;
     CHECK(checkDmarHandoff(&hosts, units, &timer, 1));
+
+    // Interrupt-only root first, then the PCI unit with two buses.
+    // Never release pre-existing storage or keep a partial set.
+    fail_at = 2;
+    units->next->tables.size = 4096;
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(units->next->tables.size == 4096 && !allocated && !released);
+    units->next->tables.size = 0;
+    timer.selected = 1;
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(!allocated && !released);
+    timer.selected = 0;
+
+    fail_at = 1;
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(allocated == 1 && released == 1 && !units->tables.address && !units->next->tables.address);
+
+    // A new fault on the first unit during the second allocation must
+    // discard both tables, including the otherwise valid PCI root.
+    allocated = released = 0;
+    fail_at = 2;
+    change = page + 4096 + 0x34;
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(allocated == 2 && released == 2 && !units->tables.address && !units->next->tables.address);
+    *change = 0;
+    change = NULL;
+
+    // Both allocations succeeded, but the second root cannot be built
+    // if two groups claim the same requester.
+    allocated = released = 0;
+    last.route.requester = 0;
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(allocated == 2 && released == 2 && !units->tables.address && !units->next->tables.address);
+    last.route.requester = 0x200;
+
+    allocated = released = 0;
+    CHECK(prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(units->tables.size == 4096 && units->next->tables.size == 5 * 4096);
+    CHECK(!prepareDmarRoots(SysBase, storage, &hosts, units, &timer, 1));
+    CHECK(allocated == 2 && !released && units->tables.address && units->next->tables.address);
 
     // Reusing the owner pointer must not revive the old driver's stop.
     CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));
@@ -369,6 +446,9 @@ int testPciHandoff(void)
     CHECK(!checkPciHandoff(&hosts));
     hosts.shared_dma.allocations = NULL;
     CHECK(checkPciHandoff(&hosts));
+    freeDmarUnits(SysBase, units);
+    units = NULL;
+    CHECK(released == 2);
 done:
     freeDmarUnits(SysBase, diagnostic);
     freeDmarUnits(SysBase, units);

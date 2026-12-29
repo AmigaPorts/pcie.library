@@ -120,6 +120,13 @@ struct DmarState {
     uint64_t capability, extended;
 };
 
+// Classic PC table storage uses CPU physical Fast RAM. Never put these
+// pages in a device DMA pool or publish them through the board API.
+struct DmarPages {
+    APTR address;
+    ULONG physical, size;
+};
+
 struct DmarUnit {
     struct DmarUnit* next;
     const struct DmarPlan* handoff; // Borrowed by the head only after successful preflight
@@ -128,6 +135,7 @@ struct DmarUnit {
     struct DmarState state;
     ULONG endpoint_masters, bridge_masters;
     ULONG ioapics, hpets, namespace_devices;
+    struct DmarPages tables; // Unpublished, owned until freeDmarUnits
 };
 
 // Sample each controller referenced by a PCI group or firmware source
@@ -151,12 +159,11 @@ BOOL beginDmarHandoff(struct ExecBase* exec_base, const struct PciHosts* hosts, 
 BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
     const struct DmarTimer* timers, ULONG count);
 
-// Classic PC table storage uses CPU physical Fast RAM. Never put these
-// pages in a device DMA pool or publish them through the board API.
-struct DmarPages {
-    APTR address;
-    ULONG physical, size;
-};
+// Under the same semaphore, with drivers stopped and timer routing held
+// stable. Prepare all roots together, once per handoff. Failure leaves
+// existing storage unchanged. No controller may reference these pages.
+BOOL prepareDmarRoots(struct ExecBase* exec_base, APTR tree_base, const struct PciHosts* hosts,
+    struct DmarUnit* units, const struct DmarTimer* timers, ULONG count);
 
 BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, ULONG base, ULONG size);
 
