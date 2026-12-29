@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "host.h"
+#include "capability.h"
+#include "probe.h"
 #include "pci_memory.h"
 
 extern struct ExecBase* SysBase;
@@ -68,6 +70,41 @@ int testPciHandoff(void)
     endpoint[81] = 64;
     CHECK(!checkPciHandoff(&hosts));
     endpoint[81] = 0;
+
+    // Q35 AMD-Vi links MSI -> HT -> MSI -> Secure Device. Both MSI
+    // controls must be disabled. Never select one of them for programming.
+    endpoint[52] = 0x60;
+    endpoint[0x60] = 5;
+    endpoint[0x61] = 0x5c;
+    endpoint[0x62] = 0x80;
+    endpoint[0x5c] = 8;
+    endpoint[0x5d] = 0x58;
+    endpoint[0x58] = 5;
+    endpoint[0x59] = 0x40;
+    endpoint[0x40] = 0x0f;
+    endpoint[0x41] = 0;
+
+    struct PciProbe probe = {.config = &second.config, .device = 0x200};
+    ULONG offset, available;
+
+    CHECK(!prepareProbe(&probe));
+    CHECK(!readBarCapability(&second.config, 0x200, 5, &offset, &available));
+    CHECK(findCapability(&second.config, 0x200, 5) == 0x60);
+    CHECK(checkPciHandoff(&hosts));
+    endpoint[0x62] |= 1;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x62] &= ~1;
+    endpoint[0x5a] = 1;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x5a] = 0;
+    endpoint[0x41] = 0x60;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x41] = 0;
+    endpoint[0x58] = 0x11;
+    endpoint[0x5b] = 0x80;
+    CHECK(!checkPciHandoff(&hosts));
+    endpoint[0x5b] = 0;
+    CHECK(checkPciHandoff(&hosts));
 
     // New function, configuration retry, removal and replacement.
     endpoint[4096] = 0x34;

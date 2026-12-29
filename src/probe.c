@@ -55,9 +55,9 @@ BOOL probeRequestsIdle(const struct PciProbe* function)
     return sameProbeState(function);
 }
 
-BOOL prepareProbe(struct PciProbe* function)
+static BOOL checkCapabilities(struct PciProbe* function, BOOL handoff)
 {
-    if (!readProbeCapabilities(function)) {
+    if (!readProbeCapabilities(function, handoff)) {
         return FALSE;
     }
 
@@ -66,6 +66,18 @@ BOOL prepareProbe(struct PciProbe* function)
     }
 
     return probeRequestsIdle(function);
+}
+
+BOOL prepareProbe(struct PciProbe* function)
+{
+    return checkCapabilities(function, FALSE);
+}
+
+BOOL checkHandoffCapabilities(const struct PciConfig* config, ULONG device)
+{
+    struct PciProbe function = {.config = config, .device = device};
+
+    return checkCapabilities(&function, TRUE);
 }
 
 // A failed read invalidates the probe. Retry once to recover a register

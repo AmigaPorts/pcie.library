@@ -27,11 +27,10 @@ static BOOL checkStoppedFunction(const struct PciDevice* device, const struct Pc
         return FALSE;
     }
 
-    struct PciProbe probe = {.config = device->config, .device = function->device};
     ULONG command;
 
-    return prepareProbe(&probe) && readConfig(device->config, function->device, 4, 2, &command) &&
-        command == (saved->command & ~4U);
+    return checkHandoffCapabilities(device->config, function->device) &&
+        readConfig(device->config, function->device, 4, 2, &command) && command == (saved->command & ~4U);
 }
 
 BOOL checkPciHandoff(const struct PciHosts* hosts)

@@ -177,7 +177,8 @@ static inline BOOL hasProbeChecks(const struct PciProbe* function)
 
 // Enabled message interrupts, power changes and pending requests prevent
 // sizing. Passing these checks cannot establish exclusive access.
-BOOL readProbeCapabilities(struct PciProbe* function);
+BOOL readProbeCapabilities(struct PciProbe* function, BOOL handoff);
+BOOL checkHandoffCapabilities(const struct PciConfig* config, ULONG device);
 BOOL prepareProbe(struct PciProbe* function);
 BOOL probeRequestsIdle(const struct PciProbe* function);
 BOOL sameProbeState(const struct PciProbe* function);

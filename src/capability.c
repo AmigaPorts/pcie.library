@@ -19,10 +19,12 @@ struct Capability {
     UBYTE id, offset, available;
 };
 
+enum CapabilityLookup { FIRST_MATCH, UNIQUE_MATCH, CHECK_HANDOFF };
+
 // The public lookup stops at its first match. For sizing, collect all
 // requested headers in one walk and reject ambiguous register locations.
 static BOOL walkConventional(const struct PciConfig* config, ULONG device,
-    struct Capability* wanted, unsigned count, BOOL first_only)
+    struct Capability* wanted, unsigned count, enum CapabilityLookup mode)
 {
     ULONG status, header, offset;
 
@@ -73,12 +75,26 @@ static BOOL walkConventional(const struct PciConfig* config, ULONG device,
                 continue;
             }
 
+            // The read-only handoff needs every MSI enable bit, never an
+            // address to program. A controller can expose multiple headers
+            // (e.g. QEMU AMD-Vi). Check each before following its link.
+            if (mode == CHECK_HANDOFF && wanted[i].id == 0x05) {
+                ULONG message;
+
+                if (!readConfig(config, device, offset, 4, &message) ||
+                    (message & 0xffff) != value || (message & 0x10000)) {
+                    return FALSE;
+                }
+
+                break;
+            }
+
             if (wanted[i].offset) {
                 return FALSE;
             }
 
             wanted[i].offset = offset;
-            if (first_only) {
+            if (mode == FIRST_MATCH) {
                 return TRUE;
             }
 
@@ -108,7 +124,7 @@ static BOOL walkConventional(const struct PciConfig* config, ULONG device,
 BOOL readCapability(const struct PciConfig* config, ULONG device, UBYTE capability, ULONG* result)
 {
     struct Capability entry = {.id = capability};
-    if (!result || !walkConventional(config, device, &entry, 1, TRUE)) {
+    if (!result || !walkConventional(config, device, &entry, 1, FIRST_MATCH)) {
         return FALSE;
     }
 
@@ -120,7 +136,7 @@ BOOL readBarCapability(const struct PciConfig* config, ULONG device, UBYTE capab
     ULONG* result, ULONG* available)
 {
     struct Capability entry = {.id = capability};
-    if (!result || !available || !walkConventional(config, device, &entry, 1, FALSE)) {
+    if (!result || !available || !walkConventional(config, device, &entry, 1, UNIQUE_MATCH)) {
         return FALSE;
     }
 
@@ -129,7 +145,7 @@ BOOL readBarCapability(const struct PciConfig* config, ULONG device, UBYTE capab
     return TRUE;
 }
 
-BOOL readProbeCapabilities(struct PciProbe* function)
+BOOL readProbeCapabilities(struct PciProbe* function, BOOL handoff)
 {
     enum { POWER, EXPRESS, MSI, MSIX, COUNT };
     struct Capability entries[COUNT] = {
@@ -139,7 +155,8 @@ BOOL readProbeCapabilities(struct PciProbe* function)
 
     // Message Control is in the header dword. PMCSR and Device Status
     // must fit before the nearest higher capability header.
-    if (!walkConventional(function->config, function->device, entries, COUNT, FALSE) ||
+    if (!walkConventional(function->config, function->device, entries, COUNT,
+            handoff ? CHECK_HANDOFF : UNIQUE_MATCH) ||
         (entries[POWER].offset && entries[POWER].available < 8) ||
         (entries[EXPRESS].offset && entries[EXPRESS].available < 12)) {
         return FALSE;
