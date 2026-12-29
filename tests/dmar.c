@@ -76,6 +76,7 @@ static int testInterrupts(void)
     struct DmarPlan plan = {.sources = &second};
     struct DmarInterrupts ids = {0};
 
+    CHECK(!checkDmarTimers(&plan, NULL, 0));
     CHECK(!matchDmarInterrupts(&ids, TRUE, &plan));
     CHECK(collectDmarInterrupts(&ids, hpet, sizeof(hpet)));
     hpet[52] = 0;
@@ -85,10 +86,32 @@ static int testInterrupts(void)
     CHECK(matchDmarInterrupts(&ids, TRUE, &plan));
     CHECK(plan.unscoped_hpet[0] == 1 && !plan.unscoped_hpet[1]);
 
+    // HPET 32 is scoped. Its last comparator is capable but idle.
+    // HPET 0 is unscoped. Require both observations, in either order.
+    struct DmarTimer blocks[] = {{32, 0x80000000, 0}, {0, 0, 0}};
+    CHECK(checkDmarTimers(&plan, blocks, 2));
+    CHECK(!checkDmarTimers(&plan, NULL, 2));
+    CHECK(!checkDmarTimers(&plan, blocks, 1));
+    CHECK(!checkDmarTimers(&plan, blocks, 257));
+    blocks[0].selected = 0x80000000;
+    CHECK(!checkDmarTimers(&plan, blocks, 2));
+    blocks[0].selected = 0;
+    blocks[0].capable = 0;
+    CHECK(!checkDmarTimers(&plan, blocks, 2));
+    blocks[0].capable = 1;
+    blocks[1].number = 33;
+    CHECK(!checkDmarTimers(&plan, blocks, 2));
+    blocks[1].number = 32;
+    blocks[1].capable = 1;
+    CHECK(!checkDmarTimers(&plan, blocks, 2));
+    blocks[1].number = 0;
+    CHECK(!checkDmarTimers(&plan, blocks, 2));
+
     // Without interrupt remapping, an unlisted I/O APIC is allowed.
     // Explicit scopes still have to match, regardless of INTR_REMAP.
     plan.sources = &first;
     CHECK(matchDmarInterrupts(&ids, FALSE, &plan));
+    CHECK(checkDmarTimers(&plan, blocks, 2));
     CHECK(!matchDmarInterrupts(&ids, TRUE, &plan));
     timer.number = 31;
     CHECK(!matchDmarInterrupts(&ids, FALSE, &plan));

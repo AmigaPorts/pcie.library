@@ -134,6 +134,48 @@ BOOL matchDmarInterrupts(const struct DmarInterrupts* ids, BOOL remapping, struc
     for (unsigned i = 0; i < 8; ++i) {
         plan->unscoped_hpet[i] = remaining.hpets[i];
     }
+    plan->interrupt_remapping = remapping;
+    plan->interrupts_checked = TRUE;
+    return TRUE;
+}
+
+BOOL checkDmarTimers(const struct DmarPlan* plan, const struct DmarTimer* timers, ULONG count)
+{
+    if (!plan || !plan->interrupts_checked || count > 256 || (count && !timers)) {
+        return FALSE;
+    }
+
+    ULONG scoped[8] = {0};
+    for (const struct DmarSource* source = plan->sources; source; source = source->next) {
+        if (source->type == DMAR_HPET && !addId(scoped, source->number)) {
+            return FALSE;
+        }
+    }
+
+    ULONG seen[8] = {0};
+    for (ULONG i = 0; i < count; ++i) {
+        const struct DmarTimer* timer = timers + i;
+        if (timer->selected || !addId(seen, timer->number)) {
+            return FALSE;
+        }
+
+        // VT-d 8.3.1.2. A capable comparator still needs a scope when
+        // routed through an I/O APIC or when its interrupt is masked.
+        ULONG bit = 1UL << (timer->number & 31);
+        if (scoped[timer->number >> 5] & bit) {
+            if (!timer->capable) {
+                return FALSE;
+            }
+        } else if (plan->interrupt_remapping && timer->capable) {
+            return FALSE;
+        }
+    }
+
+    for (unsigned i = 0; i < 8; ++i) {
+        if (seen[i] != (scoped[i] | plan->unscoped_hpet[i])) {
+            return FALSE;
+        }
+    }
     return TRUE;
 }
 

@@ -69,6 +69,7 @@ struct DmarPlan {
     // Set by discovery only. Bit n means HPET n exists but has no scope.
     // Its comparators' MSI capabilities cannot be inferred from ACPI.
     ULONG unscoped_hpet[8];
+    BOOL interrupts_checked, interrupt_remapping; // DMAR advertises support, not active state.
 };
 
 struct DmarInterrupts {
@@ -80,6 +81,16 @@ struct DmarInterrupts {
 // Start with zeroed scratch storage and discard it on any error.
 BOOL collectDmarInterrupts(struct DmarInterrupts* ids, const UBYTE* data, ULONG size);
 BOOL matchDmarInterrupts(const struct DmarInterrupts* ids, BOOL remapping, struct DmarPlan* plan);
+
+struct DmarTimer {
+    UBYTE number; // HPET table number, independent of discovery order
+    ULONG capable, selected; // One bit per comparator for FSB delivery
+};
+
+// Supply one complete observation per block, matched by the timer owner
+// to the same ACPI snapshot. Reject any selected message route, including
+// masked comparators. No timer MMIO, interrupt claims or DMA authorization.
+BOOL checkDmarTimers(const struct DmarPlan* plan, const struct DmarTimer* timers, ULONG count);
 
 // Hold the library semaphore and retain the DMAR snapshot and unmodified
 // discoverPciHosts catalog until release. Start empty. Failure leaves the
