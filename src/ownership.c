@@ -28,6 +28,7 @@ BOOL obtainCatalogCard(struct ExecBase* SysBase, struct PciCatalog* catalog, str
     }
 
     device->board.owner = taskOwner(SysBase);
+    device->handoff_owner = NULL;
 
     return TRUE;
 }
@@ -38,5 +39,6 @@ void releaseCatalogCard(struct ExecBase* SysBase, struct PciCatalog* catalog, st
 
     if (device && device->board.owner == taskOwner(SysBase)) {
         device->board.owner = NULL;
+        device->handoff_owner = NULL;
     }
 }

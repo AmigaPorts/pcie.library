@@ -40,6 +40,8 @@ struct PciDevice {
     PciInterruptProvider* interrupt_library;
     struct PciInterruptAllocation* interrupt_allocation;
     struct PciInterruptSet* interrupt_set;
+    // The claim that cleared inherited bus mastering. Never survives release.
+    struct Node* handoff_owner;
 };
 
 struct PciCatalog {

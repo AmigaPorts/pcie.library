@@ -40,6 +40,11 @@ BOOL discoverPciHosts(struct ExecBase* exec_base, APTR tree_base, APTR root, str
 BOOL checkPciHandoffStart(const struct PciHosts* hosts);
 BOOL checkPciHandoff(const struct PciHosts* hosts);
 
+// During a validated handoff only, under the library semaphore. The driver
+// must stop its engine first. Accept only the original command with bus
+// mastering cleared. Failure after the write does not restart the device.
+BOOL clearHandoffMaster(struct PciDevice* device, ULONG command);
+
 // Initialize all hosts' inbound maps together, using the described CPU cache
 // alignment and RAM. Start with empty DMA states. Failure rolls back all maps;
 // no device or buffer is exposed by this operation. Hold the library semaphore.

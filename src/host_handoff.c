@@ -49,6 +49,31 @@ static BOOL sameHandoffBars(const struct PciDevice* device)
     return resizable == saved->resizable;
 }
 
+BOOL clearHandoffMaster(struct PciDevice* device, ULONG command)
+{
+    if (!device || !device->board.owner || device->handoff_owner || !device->resources_prepared ||
+        !(device->info.command & 4) || command != (device->info.command & ~4U)) {
+        return FALSE;
+    }
+
+    const struct PciConfig* config = device->config;
+    ULONG slot = device->info.function.device;
+    ULONG current;
+
+    if (!checkCatalogFunction(device) || !sameHandoffBars(device) ||
+        !checkHandoffCapabilities(config, slot) ||
+        !writeConfig(config, slot, 4, 2, command) ||
+        !readConfig(config, slot, 4, 2, &current) || current != command ||
+        !checkHandoffCapabilities(config, slot)) {
+        return FALSE;
+    }
+
+    // The board owner alone is advisory. Remember the particular claim
+    // that requested the clear and observed its complete readback.
+    device->handoff_owner = device->board.owner;
+    return TRUE;
+}
+
 static BOOL checkHandoffFunction(const struct PciDevice* device, const struct PciFunction* current,
     BOOL stopped)
 {
@@ -69,11 +94,12 @@ static BOOL checkHandoffFunction(const struct PciDevice* device, const struct Pc
 
     // Existing masters need complete mappings before the drivers can
     // take ownership. A cleared command alone cannot prove a handoff.
-    if (!stopped && device->board.owner) {
+    if (!stopped && (device->board.owner || device->handoff_owner)) {
         return FALSE;
     }
 
-    if ((saved->command & 4) && (!device->resources_prepared || (stopped && !device->board.owner))) {
+    if ((saved->command & 4) && (!device->resources_prepared ||
+        (stopped && (!device->handoff_owner || device->handoff_owner != device->board.owner)))) {
         return FALSE;
     }
 

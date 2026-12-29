@@ -73,6 +73,7 @@ BOOL setCatalogOwner(struct PciCatalog* catalog, struct pci_dev* board, struct N
     }
 
     device->board.owner = owner;
+    device->handoff_owner = NULL;
 
     return TRUE;
 }

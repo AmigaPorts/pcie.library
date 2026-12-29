@@ -173,6 +173,8 @@ add_executable(dmar_plan EXCLUDE_FROM_ALL
     src/ivrs_discovery.c
     tests/host_handoff.c
     src/host_handoff.c
+    src/find.c
+    src/ownership.c
     src/enumeration.c
     src/probe.c
     src/resource.c

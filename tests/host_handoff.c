@@ -67,10 +67,43 @@ int testPciHandoff(void)
     endpoint[20] = 1;
 
     CHECK(!checkPciHandoff(&hosts));
+    CHECK(!clearHandoffMaster(&child, 2) && endpoint[4] == 6);
     endpoint[4] = 2;
     CHECK(!checkPciHandoffStart(&hosts));
     CHECK(!checkPciHandoff(&hosts));
-    child.board.owner = (struct Node*)&child;
+    struct Node* owner = (struct Node*)&child;
+    CHECK(setCatalogOwner(&hosts.catalog, &child.board, owner));
+    CHECK(!checkPciHandoff(&hosts));
+    CHECK(!clearHandoffMaster(&child, 2) && !child.handoff_owner);
+
+    endpoint[4] = 6;
+    CHECK(!clearHandoffMaster(&child, 6));
+    CHECK(!clearHandoffMaster(&child, 0));
+    CHECK(!clearHandoffMaster(&child, 0x10002));
+    endpoint[20] = 2;
+    CHECK(!clearHandoffMaster(&child, 2));
+    endpoint[20] = 1;
+    endpoint[74] = 0x20;
+    CHECK(!clearHandoffMaster(&child, 2) && endpoint[4] == 6 && !child.handoff_owner);
+    endpoint[74] = 0;
+    CHECK(clearHandoffMaster(&child, 2) && child.handoff_owner == owner);
+    CHECK(!clearHandoffMaster(&child, 2));
+    CHECK(!setCatalogOwner(&hosts.catalog, &child.board, owner));
+    CHECK(checkPciHandoff(&hosts));
+
+    // Reusing the owner pointer must not revive the old driver's stop.
+    CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));
+    CHECK(setCatalogOwner(&hosts.catalog, &child.board, owner));
+    CHECK(!checkPciHandoff(&hosts) && !child.handoff_owner);
+    CHECK(setCatalogOwner(&hosts.catalog, &child.board, NULL));
+    CHECK(obtainCatalogCard(SysBase, &hosts.catalog, &child.board));
+    endpoint[4] = 6;
+    CHECK(clearHandoffMaster(&child, 2) && checkPciHandoff(&hosts));
+    releaseCatalogCard(SysBase, &hosts.catalog, &child.board);
+    CHECK(obtainCatalogCard(SysBase, &hosts.catalog, &child.board));
+    CHECK(!checkPciHandoff(&hosts) && !child.handoff_owner);
+    endpoint[4] = 6;
+    CHECK(clearHandoffMaster(&child, 2));
     CHECK(checkPciHandoff(&hosts));
     CHECK(child.info.command == 6 && endpoint[4] == 2);
     endpoint[4] = 6;
