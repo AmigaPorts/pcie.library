@@ -185,7 +185,6 @@ BOOL sampleDmarUnits(struct ExecBase* SysBase, const struct DmarPlan* plan, stru
         goto failed;
     }
 
-    pending->catalog_first = plan->groups->first;
     *result = pending;
     return TRUE;
 failed:
@@ -193,11 +192,40 @@ failed:
     return FALSE;
 }
 
-BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units)
+BOOL beginDmarHandoff(struct ExecBase* SysBase, const struct PciHosts* hosts, const struct DmarPlan* plan,
+    const struct DmarTimer* timers, ULONG count, struct DmarUnit** result)
+{
+    if (!SysBase || !hosts || !plan || !plan->groups || plan->groups->first != hosts->catalog.first ||
+        !result || *result || !checkDmarTimers(plan, timers, count) || !checkPciHandoffStart(hosts)) {
+        return FALSE;
+    }
+
+    struct DmarUnit* pending = NULL;
+    if (!sampleDmarUnits(SysBase, plan, &pending)) {
+        return FALSE;
+    }
+
+    // This path stops PCI functions only. Leave firmware state, including
+    // latched status and faults, and unclaimed ACPI DMA engines alone.
+    for (const struct DmarUnit* unit = pending; unit; unit = unit->next) {
+        if (unit->state.status || unit->state.faults || unit->namespace_devices) {
+            freeDmarUnits(SysBase, pending);
+            return FALSE;
+        }
+    }
+
+    pending->handoff = plan;
+    *result = pending;
+    return TRUE;
+}
+
+BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
+    const struct DmarTimer* timers, ULONG count)
 {
     // The discovery catalog still records the original command. Only
     // checkPciHandoff verifies the changed command against the live claim.
-    return hosts && units && units->catalog_first == hosts->catalog.first &&
+    return hosts && units && units->handoff && units->handoff->groups &&
+        units->handoff->groups->first == hosts->catalog.first && checkDmarTimers(units->handoff, timers, count) &&
         checkPciHandoff(hosts) && sameStates(units) &&
         checkPciHandoff(hosts) && sameStates(units);
 }

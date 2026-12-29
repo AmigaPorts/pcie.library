@@ -121,7 +121,7 @@ struct DmarState {
 
 struct DmarUnit {
     struct DmarUnit* next;
-    const struct PciDevice* catalog_first; // Set only on the complete sample's head
+    const struct DmarPlan* handoff; // Borrowed by the head only after successful preflight
     ULONG unit;
     struct DmarWindow window;
     struct DmarState state;
@@ -138,7 +138,14 @@ struct DmarUnit {
 BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarPlan* plan, struct DmarUnit** result);
 void freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);
 
-// Under the same semaphore, retain the original catalog and complete
-// pre-stop sample. Compare remapper state across the drivers' bus-master
-// clears. Unchanged state alone does not establish ownership or drain DMA.
-BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units);
+// After inspecting the firmware BARs and reservations, before driver
+// claims. Retain the checked plan and original catalog until freeDmarUnits.
+// As with sampleDmarUnits, keep the output empty on entry and on failure.
+BOOL beginDmarHandoff(struct ExecBase* exec_base, const struct PciHosts* hosts, const struct DmarPlan* plan,
+    const struct DmarTimer* timers, ULONG count, struct DmarUnit** result);
+
+// Under the same library semaphore, supply fresh timer observations after
+// the drivers stop. Unchanged state alone does not establish ownership or
+// drain DMA. A diagnostic sample cannot substitute for beginDmarHandoff.
+BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
+    const struct DmarTimer* timers, ULONG count);
