@@ -135,7 +135,8 @@ struct DmarUnit {
     struct DmarState state;
     ULONG endpoint_masters, bridge_masters;
     ULONG ioapics, hpets, namespace_devices;
-    struct DmarPages tables; // Unpublished, owned until freeDmarUnits
+    struct DmarPages tables;
+    BOOL pinned; // Hardware may retain the root even on a failed handoff
 };
 
 // Sample each controller referenced by a PCI group or firmware source
@@ -145,7 +146,8 @@ struct DmarUnit {
 // and no enabled bus masters do not establish ownership or quiescence.
 // Start with an empty list. Failure leaves it empty.
 BOOL sampleDmarUnits(struct ExecBase* exec_base, const struct DmarPlan* plan, struct DmarUnit** result);
-void freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);
+// Refuse the entire release if any tables may still be in use.
+BOOL freeDmarUnits(struct ExecBase* exec_base, struct DmarUnit* units);
 
 // After inspecting the firmware BARs and reservations, before driver
 // claims. Retain the checked plan and original catalog until freeDmarUnits.
@@ -172,6 +174,13 @@ BOOL prepareDmarRoots(struct ExecBase* exec_base, APTR tree_base, const struct P
 // to polls completion reads. On failure keep masters stopped, including on
 // units already drained. Does not publish tables or authorize DMA.
 BOOL drainDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units,
+    const struct DmarTimer* timers, ULONG count, const struct DmarWindow* owned, ULONG windows, ULONG polls);
+
+// Same ownership and exclusion requirements as drainDmarHandoff. Start
+// with fresh, fully built tables. Retain the complete handoff while
+// pinned, even on failure. Keep bus mastering disabled. Only firmware
+// reservations are mapped at this point.
+BOOL enableDmarTranslation(struct ExecBase* exec_base, const struct PciHosts* hosts, struct DmarUnit* units,
     const struct DmarTimer* timers, ULONG count, const struct DmarWindow* owned, ULONG windows, ULONG polls);
 
 BOOL checkDmarRam(const struct DmarUnit* units, const UBYTE* map, ULONG bytes, ULONG base, ULONG size);

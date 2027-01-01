@@ -6,7 +6,7 @@
 #include "pci_memory.h"
 
 extern struct ExecBase* SysBase;
-int testDmarDrain(const struct PciHosts* hosts, const struct DmarUnit* units,
+int testDmarDrain(const struct PciHosts* hosts, struct DmarUnit* units,
     const struct DmarTimer* timer, UBYTE* page);
 
 #define CHECK(condition)        \
@@ -36,7 +36,7 @@ BOOL __wrap_allocateDmarPages(struct ExecBase* exec, APTR tree, const struct Dma
     for (ULONG i = 0; i < count * 4096; ++i) {
         address[i] = 0;
     }
-    *result = (struct DmarPages){address, 0x1000000 + allocated * 4096, count * 4096};
+    *result = (struct DmarPages){address, (ULONG)(uintptr_t)address, count * 4096};
     ++allocated;
     if (allocated == 2 && change) {
         *change = 2;

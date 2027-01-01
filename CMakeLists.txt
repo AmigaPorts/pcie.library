@@ -144,6 +144,8 @@ add_executable(dmar_plan EXCLUDE_FROM_ALL
     tests/dmar_tables.c
     tests/dmar_drain.c
     src/dmar_drain.c
+    src/dmar_restart.c
+    src/dmar_recover.c
     src/dma_acpi.c
     src/dmar_discovery.c
     src/dmar_memory.c
@@ -165,6 +167,13 @@ target_link_libraries(dmar_plan PRIVATE pcie devicetree interrupt)
 target_compile_options(dmar_plan PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
 target_link_options(dmar_plan PRIVATE -m68040
     -Wl,--wrap=allocateDmarPages,--wrap=freeDmarPages,--wrap=writePciLong)
+
+add_executable(dmar_restart EXCLUDE_FROM_ALL tests/dmar_restart.c
+    src/dmar_restart.c src/dmar_memory.c src/dmar.c src/devicetree_address.c)
+target_include_directories(dmar_restart PRIVATE include/private)
+target_link_libraries(dmar_restart PRIVATE pcie devicetree interrupt)
+target_compile_options(dmar_restart PRIVATE -O2 -m68040 -fomit-frame-pointer -Wall -Wextra -Werror)
+target_link_options(dmar_restart PRIVATE -m68040 -Wl,--wrap=enableDmarTranslation)
 
 add_executable(classic_dma EXCLUDE_FROM_ALL tests/classic_dma.c)
 add_dependencies(classic_dma pcie)

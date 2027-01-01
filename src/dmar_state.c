@@ -76,14 +76,21 @@ static BOOL checkDevices(const struct DmarGroup* group)
     return device == (group->next ? group->next->first : NULL);
 }
 
-void freeDmarUnits(struct ExecBase* SysBase, struct DmarUnit* units)
+BOOL freeDmarUnits(struct ExecBase* SysBase, struct DmarUnit* units)
 {
+    for (const struct DmarUnit* unit = units; unit; unit = unit->next) {
+        if (unit->pinned) {
+            return FALSE;
+        }
+    }
+
     while (units) {
         struct DmarUnit* next = units->next;
         freeDmarPages(SysBase, &units->tables);
         freePciData(SysBase, units, sizeof(*units));
         units = next;
     }
+    return TRUE;
 }
 
 // A single DRHD can serve many PCI groups and firmware devices. Check
@@ -225,7 +232,7 @@ BOOL checkDmarHandoff(const struct PciHosts* hosts, const struct DmarUnit* units
 {
     // The discovery catalog still records the original command. Only
     // checkPciHandoff verifies the changed command against the live claim.
-    return hosts && units && units->handoff && units->handoff->groups &&
+    return hosts && units && !units->pinned && units->handoff && units->handoff->groups &&
         units->handoff->groups->first == hosts->catalog.first && checkDmarTimers(units->handoff, timers, count) &&
         checkPciHandoff(hosts) && sameStates(units) &&
         checkPciHandoff(hosts) && sameStates(units);

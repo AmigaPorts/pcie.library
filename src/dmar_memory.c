@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include "dmar.h"
+#include "dmar_restart.h"
 #include "devicetree_address.h"
 #include "tree_client.h"
 
@@ -32,20 +32,23 @@ static APTR claimPages(struct ExecBase* SysBase, ULONG base, ULONG span, ULONG s
 
     for (struct MemHeader* header = (struct MemHeader*)SysBase->MemList.lh_Head;
          header->mh_Node.ln_Succ && !result; header = (struct MemHeader*)header->mh_Node.ln_Succ) {
-        if ((header->mh_Attributes & (MEMF_PUBLIC | MEMF_FAST)) != (MEMF_PUBLIC | MEMF_FAST)) {
+        const ULONG required = MEMF_PUBLIC | MEMF_FAST | MEMF_KICK;
+        if ((header->mh_Attributes & required) != required) {
             continue;
         }
 
         for (struct MemChunk* chunk = header->mh_First; chunk; chunk = chunk->mc_Next) {
             uint64_t start = (uintptr_t)chunk;
             uint64_t end = start + chunk->mc_Bytes;
-            uint64_t first = start > base ? (start + 4095) & ~UINT64_C(4095) : base;
+            uint64_t lower = start > base ? start : base;
+            uint64_t first = (lower + sizeof(struct MemChunk) + 4095) & ~UINT64_C(4095);
             if (end > (uint64_t)base + span) {
                 end = (uint64_t)base + span;
             }
             if (first < end && size <= end - first) {
-                result = AllocAbs(size, (APTR)(uintptr_t)first);
-                if (result) {
+                APTR allocation = (APTR)(uintptr_t)(first - sizeof(struct MemChunk));
+                if (AllocAbs(size + sizeof(struct MemChunk), allocation)) {
+                    result = (APTR)(uintptr_t)first;
                     break;
                 }
             }
@@ -133,7 +136,7 @@ BOOL allocateDmarPages(struct ExecBase* SysBase, APTR DeviceTreeBase, const stru
 void freeDmarPages(struct ExecBase* SysBase, struct DmarPages* pages)
 {
     if (pages->address) {
-        FreeMem(pages->address, pages->size);
+        FreeMem(dmarAllocationBase(pages), dmarAllocationSize(pages));
         *pages = (struct DmarPages){0};
     }
 }
