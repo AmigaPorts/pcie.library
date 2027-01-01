@@ -24,6 +24,7 @@ static APTR pages[4];
 static APTR borrowed;
 static ULONG borrowed_flags;
 static BOOL missing, wrong_physical, fail_map, fail_allocate;
+static BOOL supervisor;
 
 static APTR allocate(struct ExecIFace* self, uint32 bytes, const struct TagItem* tags)
 {
@@ -92,6 +93,10 @@ static ULONG attributes(struct MMUIFace* self, APTR page, ULONG flags)
 
 static BOOL map(struct MMUIFace* self, APTR address, APTR target, ULONG size, ULONG flags)
 {
+    if (!supervisor) {
+        abort();
+    }
+
     if (fail_map || self != &mmu || address != target || address == borrowed || size != page_size ||
         flags != (MEMATTRF_GUARDED | MEMATTRF_CACHEINHIBIT | MEMATTRF_READ_WRITE)) {
         return FALSE;
@@ -110,7 +115,7 @@ static BOOL map(struct MMUIFace* self, APTR address, APTR target, ULONG size, UL
 
 static void unmap(struct MMUIFace* self, APTR address, ULONG size)
 {
-    if (self != &mmu || size != page_size || address == borrowed) {
+    if (!supervisor || self != &mmu || size != page_size || address == borrowed) {
         abort();
     }
 
@@ -124,7 +129,6 @@ static void unmap(struct MMUIFace* self, APTR address, ULONG size)
     abort();
 }
 
-static BOOL supervisor;
 static unsigned lookups;
 
 static APTR superState(struct ExecIFace* self)
@@ -315,13 +319,15 @@ int main(void)
     wrong_physical = FALSE;
     fail_map = TRUE;
     CHECK(!mapConfigPage(&config, 4096));
-    CHECK(maps == unmaps);
+    CHECK(maps == unmaps && !supervisor);
     fail_map = FALSE;
+    supervisor = TRUE;
     CHECK(mapConfigPage(&config, config.size - 1));
     CHECK(mapConfigPage(&config, config.size - 4));
     CHECK(maps == 2);
     discardConfigPage(&config, 0xffff, 1);
-    CHECK(maps == unmaps);
+    CHECK(maps == unmaps && supervisor);
+    supervisor = FALSE;
 
     int result = checkBarRegions(&config);
     if (result) {

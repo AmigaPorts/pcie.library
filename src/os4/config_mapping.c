@@ -72,6 +72,33 @@ BOOL openConfigMapping(struct ExecBase* sys, struct PciConfig* config)
     return TRUE;
 }
 
+// Classic Exec needs supervisor access when changing page table entries.
+// Calls from disk-loaded monitor drivers can arrive in user mode.
+static BOOL mapPage(struct ConfigMapping* mapping, APTR page, ULONG attributes)
+{
+    struct ExecIFace* exec = (struct ExecIFace*)mapping->sys->MainInterface;
+    APTR stack = exec->SuperState();
+    BOOL mapped = mapping->mmu->MapMemory(page, page, mapping->page_size, attributes);
+
+    if (stack) {
+        exec->UserState(stack);
+    }
+
+    return mapped;
+}
+
+static void unmapPage(struct ConfigMapping* mapping, APTR page)
+{
+    struct ExecIFace* exec = (struct ExecIFace*)mapping->sys->MainInterface;
+    APTR stack = exec->SuperState();
+
+    mapping->mmu->UnmapMemory(page, mapping->page_size);
+
+    if (stack) {
+        exec->UserState(stack);
+    }
+}
+
 static BOOL acquirePage(struct ConfigMapping* mapping, APTR page, BOOL* acquired)
 {
     // Borrow compatible mappings. Never change attributes or replace a page
@@ -83,7 +110,7 @@ static BOOL acquirePage(struct ConfigMapping* mapping, APTR page, BOOL* acquired
     *acquired = attributes == MEMATTRF_NOT_MAPPED;
 
     if (*acquired) {
-        if (!mmu->MapMemory(page, page, mapping->page_size, required)) {
+        if (!mapPage(mapping, page, required)) {
             return FALSE;
         }
 
@@ -93,7 +120,7 @@ static BOOL acquirePage(struct ConfigMapping* mapping, APTR page, BOOL* acquired
     struct ExecIFace* exec = (struct ExecIFace*)mapping->sys->MainInterface;
     if ((attributes & mask) != required || !identityIoPage(exec, mmu, page, !*acquired)) {
         if (*acquired) {
-            mmu->UnmapMemory(page, mapping->page_size);
+            unmapPage(mapping, page);
         }
         return FALSE;
     }
@@ -140,7 +167,7 @@ static void releaseBarPages(struct ConfigMapping* mapping, struct BarPages* keep
         for (ULONG i = 0; i < run->count; ++i) {
             APTR page = (APTR)(run->start + i * mapping->page_size);
 
-            mapping->mmu->UnmapMemory(page, mapping->page_size);
+            unmapPage(mapping, page);
         }
 
         freePciData(mapping->sys, run, sizeof(*run));
@@ -182,7 +209,7 @@ BOOL mapBarRegion(const struct PciConfig* config, ULONG address, ULONG size)
             if (!run) {
                 run = allocatePciData(mapping->sys, sizeof(*run), TRUE);
                 if (!run) {
-                    mapping->mmu->UnmapMemory((APTR)page, mapping->page_size);
+                    unmapPage(mapping, (APTR)page);
                     releaseBarPages(mapping, keep);
                     return FALSE;
                 }
@@ -210,7 +237,7 @@ static void releasePage(const struct PciConfig* config, ULONG index)
     if (*owned & bit) {
         APTR page = (APTR)(config->address + index * mapping->page_size);
 
-        mapping->mmu->UnmapMemory(page, mapping->page_size);
+        unmapPage(mapping, page);
         *owned &= ~bit;
     }
 }
